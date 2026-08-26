@@ -3,13 +3,14 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from krita import DoubleSliderSpinBox
+from krita import DoubleSliderSpinBox, SliderSpinBox
 from PyQt6.QtCore import QAbstractItemModel, QRegularExpression, QRegularExpressionMatch, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QIcon, QRegularExpressionValidator
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -308,8 +309,6 @@ class SpinBoxSetting(SettingWidget):
 
 
 class SliderSetting(SettingWidget):
-    _is_float = False
-
     def __init__(
         self,
         setting: Setting,
@@ -323,11 +322,17 @@ class SliderSetting(SettingWidget):
         self._format_string = format
         self._is_float = isinstance(setting.default, float)
 
-        self.slider = DoubleSliderSpinBox()
-        self.slider.setRange(minimum, maximum, decimals)
-        self._spin = self.slider.widget()
+        if self._is_float:
+            self.slider = DoubleSliderSpinBox()
+            self.slider.setRange(minimum, maximum, decimals)
+            self._spin = self.slider.widget()
+            self._spin.setSingleStep(10**-decimals)
+        else:
+            self.slider = SliderSpinBox()
+            self.slider.setRange(int(minimum), int(maximum))
+            self._spin = self.slider.widget()
+            self._spin.setSingleStep(1)
         self._spin.setSuffix(suffix)
-        self._spin.setSingleStep(10**-decimals)
         self._spin.setMinimumWidth(235)
         self._spin.setMaximumWidth(300)
         self._spin.valueChanged.connect(self.value_changed)
@@ -339,7 +344,21 @@ class SliderSetting(SettingWidget):
 
     @value.setter
     def value(self, v: float):
-        self._spin.setValue(v)
+        if isinstance(self._spin, QDoubleSpinBox):
+            self._spin.setValue(v)
+        else:
+            self._spin.setValue(round(v))
+
+    @property
+    def soft_max(self):
+        return self.slider.softMaximum()
+
+    @soft_max.setter
+    def soft_max(self, v: float):
+        if isinstance(self.slider, DoubleSliderSpinBox):
+            self.slider.setSoftMaximum(v)
+        else:
+            self.slider.setSoftMaximum(round(v))
 
 
 ComboItemList = list[str] | list[tuple[str, Any]] | list[tuple[str, Any, QIcon]] | type[Enum]
