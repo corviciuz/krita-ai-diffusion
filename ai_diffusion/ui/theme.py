@@ -43,11 +43,12 @@ icon_path = Path(__file__).parent.parent / "icons"
 _icon_cache: dict[tuple[str, bool], QIcon] = {}
 
 
-def icon(name: str):
-    key = (name, is_dark)
+def icon(name: str, dark: bool | None = None):
+    dark_mode = is_dark if dark is None else dark
+    key = (name, dark_mode)
     if cached := _icon_cache.get(key):
         return cached
-    theme = "dark" if is_dark else "light"
+    theme = "dark" if dark_mode else "light"
     path = icon_path / f"{name}-{theme}.svg"
     if not path.exists():
         path = path.with_suffix(".png")
