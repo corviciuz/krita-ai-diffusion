@@ -238,13 +238,6 @@ class ComfyClient(Client):
         except Exception:
             models.vae_approx = []
 
-        # Workarounds for DirectML
-        if self.device_info.type == "privateuseone":
-            # OmniSR causes a crash
-            for n in [2, 3, 4]:
-                id = resource_id(ResourceKind.upscaler, Arch.all, UpscalerName.fast_x(n))
-                available_resources[id] = models.default_upscaler
-
     async def _check_websocket(self, url: str, args: dict):
         try:
             async with websockets.connect(f"{url}/ws?clientId={self._id}", **args):
