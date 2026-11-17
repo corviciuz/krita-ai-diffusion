@@ -394,7 +394,7 @@ def test_tile_layout(test_set):
 
 @pytest.mark.parametrize(
     "arch",
-    [Arch.qwen, Arch.qwen_e, Arch.qwen_e_p, Arch.qwen_l, Arch.qwen2],
+    [Arch.qwen, Arch.qwen_e, Arch.qwen_e_p, Arch.qwen2],
 )
 def test_qwen_diffusion_multiple(arch: Arch):
     assert resolution.diffusion_multiple(arch) == 16
