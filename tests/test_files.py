@@ -184,3 +184,34 @@ def test_sort_filter():
     filtered.name_prefix = "piong"
     assert filtered[0].id == "piong/a.txt"
     assert filtered[1].id == "piong/c.txt"
+
+
+def test_update_no_spurious_changes_and_coalesces(tmp_path: Path):
+    test_file_path = write_test_file(tmp_path)
+    files = FileCollection(tmp_path / "db.json")
+    f0 = files.add(File.remote("dir/a.safetensors"))
+    files.set_meta(f0, "lora_triggers", "tag1")
+    files.add(File.remote("dir/b.safetensors"))
+    f2 = files.add(File.local(test_file_path, compute_hash=True))
+
+    filtered = FileFilter(files)
+    filtered.available_only = True
+    events = EventHandler(files)
+
+    # Identical remote refresh with metadata on existing entries must not emit dataChanged
+    files.update(
+        [
+            File.remote("dir/a.safetensors"),
+            File.remote("dir/b.safetensors"),
+            File.remote(test_file_path.name),
+        ],
+        FileSource.remote,
+    )
+    assert events.data_changed == [(files.index(2), files.index(2))]
+
+    # Removing multiple contiguous remote files must coalesce dataChanged and update FileFilter
+    events.data_changed.clear()
+    files.update([File.remote(test_file_path.name)], FileSource.remote)
+    assert events.data_changed == [(files.index(0), files.index(1))]
+    assert filtered.rowCount() == 1
+    assert filtered[0].id == f2.id

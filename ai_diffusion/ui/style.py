@@ -449,9 +449,15 @@ class LoraList(QWidget):
         self._item_list.setContentsMargins(0, 0, 0, 0)
         self._layout.addLayout(self._item_list)
 
-        root.files.loras.rowsInserted.connect(self._collect_filters)
-        root.files.loras.rowsRemoved.connect(self._collect_filters)
-        root.files.loras.dataChanged.connect(self._collect_filters)
+        self._folders: list[str] | None = None
+        self._filter_collect_timer = QTimer(self)
+        self._filter_collect_timer.setSingleShot(True)
+        self._filter_collect_timer.setInterval(0)
+        self._filter_collect_timer.timeout.connect(self._collect_filters)
+
+        root.files.loras.rowsInserted.connect(self._schedule_collect_filters)
+        root.files.loras.rowsRemoved.connect(self._schedule_collect_filters)
+        root.files.loras.dataChanged.connect(self._schedule_collect_filters)
         self._collect_filters()
 
     def _add_item(self, lora: dict | File | None = None):
@@ -591,20 +597,36 @@ class LoraList(QWidget):
     def _update_item(self):
         self.value_changed.emit()
 
+    def _schedule_collect_filters(self):
+        if not self._filter_collect_timer.isActive():
+            self._filter_collect_timer.start()
+
     def _collect_filters(self):
+        folders: set[str] = set()
+        for lora in root.files.loras:
+            if lora.source is not FileSource.unavailable:
+                norm = lora.id.replace("\\", "/")
+                idx = norm.find("/")
+                while idx != -1:
+                    if idx > 0:
+                        folders.add(norm[:idx])
+                    idx = norm.find("/", idx + 1)
+        sorted_folders = sorted(folders, key=str.lower)
+        self._add_button.setEnabled(root.files.loras.rowCount() > 0)
+        if sorted_folders == self._folders:
+            return
+        self._folders = sorted_folders
+        prev_filter = self._filter_combo.currentText()
         with SignalBlocker(self._filter_combo):
             self._filter_combo.clear()
             self._filter_combo.addItem(icon("filter"), "All")
-            folders = set()
-            for lora in root.files.loras:
-                if lora.source is not FileSource.unavailable:
-                    parts = Path(lora.id).parts
-                    folders.update("/".join(parts[:i]) for i in range(1, len(parts)))
             folder_icon = Krita.instance().icon("document-open")
-            for folder in sorted(folders, key=lambda x: x.lower()):
+            for folder in sorted_folders:
                 self._filter_combo.addItem(folder_icon, folder)
-        self._filter_combo.setCurrentText(LoraList.last_filter)
-        self._add_button.setEnabled(root.files.loras.rowCount() > 0)
+            if self._filter_combo.findText(LoraList.last_filter) >= 0:
+                self._filter_combo.setCurrentText(LoraList.last_filter)
+        if self._filter_combo.currentText() != prev_filter:
+            self._filter_changed()
 
     def _set_filtered_names(self):
         LoraList.last_filter = self.filter

@@ -254,16 +254,10 @@ class ComfyClient(Client):
             raise ServerError(msg)
 
     async def discover_models(self, refresh: bool):
-        if refresh:
-            nodes = ComfyObjectInfo(await self._get("object_info"))
-            try:
-                lora_node = await self._get("object_info/LoraLoader")
-                if "LoraLoader" in lora_node:
-                    nodes.nodes["LoraLoader"] = lora_node["LoraLoader"]
-            except Exception:
-                pass
-        else:
-            nodes = self.models.node_inputs
+        object_info_task = asyncio.create_task(self._get("object_info")) if refresh else None
+        lora_node_task = (
+            asyncio.create_task(self._get("object_info/LoraLoader")) if refresh else None
+        )
 
         async def inspect(folder: str):
             statuses = []
@@ -290,11 +284,23 @@ class ComfyClient(Client):
                         checkpoints.update(result)
                     else:
                         diffusion_models.update(result)
+            if object_info_task is not None:
+                nodes = ComfyObjectInfo(await object_info_task)
+                if lora_node_task is not None:
+                    try:
+                        lora_node = await lora_node_task
+                        if "LoraLoader" in lora_node:
+                            nodes.nodes["LoraLoader"] = lora_node["LoraLoader"]
+                    except Exception:
+                        pass
+            else:
+                nodes = self.models.node_inputs
         finally:
-            for inspection in inspections:
-                if not inspection.done():
-                    inspection.cancel()
-            await asyncio.gather(*inspections, return_exceptions=True)
+            tasks = [t for t in (object_info_task, lora_node_task, *inspections) if t is not None]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._refresh_models(nodes, checkpoints, diffusion_models)
 
         # Check supported base models and make sure there is at least one
@@ -544,7 +550,7 @@ class ComfyClient(Client):
             log.info(f"Inspecting models at {self.url}/api/etn/model_info/{folder_name}")
             start, timeout = time(), 600
             offset, total = 0, 100
-            chunk_size = 64
+            chunk_size = 256
             while offset < total and (time() - start) < timeout:
                 r = await self._get(
                     f"api/etn/model_info/{folder_name}?offset={offset}&limit={chunk_size}"

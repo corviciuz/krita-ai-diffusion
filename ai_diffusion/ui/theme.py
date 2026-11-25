@@ -40,9 +40,13 @@ prompt_max_line_count = 40
 copy_to_clipboard_string = _("Copy to clipboard")  # keeping translations for future use
 
 icon_path = Path(__file__).parent.parent / "icons"
+_icon_cache: dict[tuple[str, bool], QIcon] = {}
 
 
 def icon(name: str):
+    key = (name, is_dark)
+    if cached := _icon_cache.get(key):
+        return cached
     theme = "dark" if is_dark else "light"
     path = icon_path / f"{name}-{theme}.svg"
     if not path.exists():
@@ -50,7 +54,9 @@ def icon(name: str):
     if not path.exists():
         log.error(f"Icon {name} not found for theme {theme}")
         return QIcon()
-    return QIcon(str(path))
+    result = QIcon(str(path))
+    _icon_cache[key] = result
+    return result
 
 
 def checkpoint_icon(arch: Arch, format: FileFormat | None = None, client: Client | None = None):
