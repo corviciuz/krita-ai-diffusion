@@ -700,7 +700,13 @@ class DocumentModel(QObject, ObservableProperties):
             if message.images and len(message.images) > 0:
                 preview_image = message.images[0]
                 job.step_preview = preview_image
-                if not self.jobs.selection and settings.step_preview != "none":
+                if (
+                    job.id
+                    and self._layer is None
+                    and not self.jobs.selection
+                    and settings.step_preview != "none"
+                    and settings.generation_finished_action is GenerationFinishedAction.preview
+                ):
                     self.jobs.select(job.id, 0)
                 self.jobs.step_preview_updated.emit(job, preview_image)
                 if self.jobs.selection and self.jobs.selection[0].job == job.id:
@@ -746,7 +752,7 @@ class DocumentModel(QObject, ObservableProperties):
                 if action is GenerationFinishedAction.preview:
                     if self._layer is None:
                         self.jobs.select(job.id, 0)
-                    else:
+                    elif self.jobs.selection and self.jobs.selection[0].job == job.id:
                         self.show_preview(job.id, 0)
                 elif action is GenerationFinishedAction.apply:
                     self.apply_generated_result(job.id, 0)
