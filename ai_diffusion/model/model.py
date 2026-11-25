@@ -770,7 +770,7 @@ class DocumentModel(QObject, ObservableProperties):
             self._layer = None
         if self._layer is not None:
             self._layer.name = name
-            self._layer.write_pixels(scaled, bounds)
+            self._layer.write_pixels(scaled, bounds, make_visible=False)
         else:
             self._layer = self.layers.create(name, scaled, bounds, make_active=False)
             self._layer.is_locked = True
