@@ -108,15 +108,18 @@ class Layer(QObject):
 
     @is_visible.setter
     def is_visible(self, value):
-        self._node.setVisible(value)
+        if self._node.visible() != value:
+            self._node.setVisible(value)
 
     def hide(self):
-        self._node.setVisible(False)
-        self.refresh()
+        if self._node.visible():
+            self._node.setVisible(False)
+            self.refresh()
 
     def show(self):
-        self._node.setVisible(True)
-        self.refresh()
+        if not self._node.visible():
+            self._node.setVisible(True)
+            self.refresh()
 
     @property
     def is_active(self):
@@ -128,7 +131,8 @@ class Layer(QObject):
 
     @is_locked.setter
     def is_locked(self, value):
-        self._node.setLocked(value)
+        if self._node.locked() != value:
+            self._node.setLocked(value)
 
     @property
     def bounds(self):
@@ -240,8 +244,9 @@ class Layer(QObject):
             parent.addChildNode(self.node, None)
 
     def refresh(self):
-        # Hacky way of refreshing the projection of a layer, avoids a full document refresh
-        self._node.setBlendingMode(self._node.blendingMode())
+        # Use refreshProjection instead of setBlendingMode to avoid queueing KisNodePropertyListCommand
+        if doc := self._manager._doc:
+            doc.refreshProjection()
 
     def thumbnail(self, size: Extent):
         return self.node.thumbnail(*size)

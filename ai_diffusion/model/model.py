@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
-from PyQt6.QtCore import QMetaObject, QObject, Qt, QUuid, pyqtSignal
+from PyQt6.QtCore import QMetaObject, QObject, Qt, QTimer, QUuid, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QPainter
 
 from .. import eventloop, util
@@ -169,6 +169,11 @@ class DocumentModel(QObject, ObservableProperties):
         self._doc = document
         self._connection = connection
         self._layer: Layer | None = None
+        self._pending_step_preview: tuple[Job, Image] | None = None
+        self._step_preview_timer = QTimer(self)
+        self._step_preview_timer.setSingleShot(True)
+        self._step_preview_timer.setInterval(200)
+        self._step_preview_timer.timeout.connect(self._flush_step_preview_canvas)
         if settings.startup_seed > 0:
             self.seed = settings.startup_seed
             self.fixed_seed = True
@@ -700,6 +705,7 @@ class DocumentModel(QObject, ObservableProperties):
             if message.images and len(message.images) > 0:
                 preview_image = message.images[0]
                 job.step_preview = preview_image
+                auto_selected = False
                 if (
                     job.id
                     and self._layer is None
@@ -708,9 +714,12 @@ class DocumentModel(QObject, ObservableProperties):
                     and settings.generation_finished_action is GenerationFinishedAction.preview
                 ):
                     self.jobs.select(job.id, 0)
+                    auto_selected = True
                 self.jobs.step_preview_updated.emit(job, preview_image)
-                if self.jobs.selection and self.jobs.selection[0].job == job.id:
-                    self._update_step_preview_canvas(job, preview_image)
+                if not auto_selected and self.jobs.selection and self.jobs.selection[0].job == job.id:
+                    self._pending_step_preview = (job, preview_image)
+                    if not self._step_preview_timer.isActive():
+                        self._step_preview_timer.start()
         elif message.event is ClientEvent.upload:
             self.jobs.notify_started(job)
             self.progress_kind = ProgressKind.upload
@@ -740,6 +749,10 @@ class DocumentModel(QObject, ObservableProperties):
             self.report_error(Error(ErrorKind.insufficient_funds, message.error, message.result))
 
     def _finish_job(self, job: Job, event: ClientEvent):
+        if self._pending_step_preview and self._pending_step_preview[0] is job:
+            self._pending_step_preview = None
+            self._step_preview_timer.stop()
+
         if job.kind is JobKind.upscaling:
             self.upscale.set_in_progress(False)
 
@@ -759,6 +772,19 @@ class DocumentModel(QObject, ObservableProperties):
         else:
             self.jobs.notify_cancelled(job)
             self.progress = 0
+
+    def _flush_step_preview_canvas(self):
+        pending = self._pending_step_preview
+        self._pending_step_preview = None
+        if pending is None:
+            return
+        job, preview_image = pending
+        if (
+            job.state is JobState.executing
+            and self.jobs.selection
+            and self.jobs.selection[0].job == job.id
+        ):
+            self._update_step_preview_canvas(job, preview_image)
 
     def _update_step_preview_canvas(self, job: Job, preview_image: Image):
         if job.kind is JobKind.animation:
