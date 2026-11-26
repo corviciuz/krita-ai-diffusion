@@ -231,7 +231,6 @@ class HistoryWidget(QListWidget):
             self._add_item(job, progress_item, 0)
             if self._model.jobs.selection and self._model.jobs.selection[0].job == job.id:
                 progress_item.setSelected(True)
-            self.scrollToBottom()
         elif isinstance(item, ProgressListItem):
             item.update_image(image)
 
