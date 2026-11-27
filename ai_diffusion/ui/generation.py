@@ -101,6 +101,7 @@ class HistoryWidget(QListWidget):
         super().__init__(parent)
         self._model = root.active_model
         self._connections = []
+        self._auto_scroll = True
 
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setResizeMode(QListView.ResizeMode.Adjust)
@@ -130,7 +131,8 @@ class HistoryWidget(QListWidget):
         self._apply_button.setFixedHeight(f.height() + 8)
         self._context_button.setFixedWidth(f.height() + 8)
         if scrollbar := self.verticalScrollBar():
-            scrollbar.valueChanged.connect(self.update_apply_button)
+            scrollbar.valueChanged.connect(self._on_scroll_changed)
+            scrollbar.rangeChanged.connect(self._on_scroll_range_changed)
 
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
@@ -162,9 +164,6 @@ class HistoryWidget(QListWidget):
         if not self.is_finished(job):
             return  # Only finished diffusion/animation jobs have images to show
 
-        scrollbar = self.verticalScrollBar()
-        scroll_to_bottom = scrollbar and scrollbar.value() >= scrollbar.maximum() - 4
-
         existing_item = self._find(JobQueue.Item(ensure(job.id), 0))
         if existing_item is not None:
             if isinstance(existing_item, ProgressListItem):
@@ -174,8 +173,6 @@ class HistoryWidget(QListWidget):
             if job.kind is JobKind.diffusion and not job.params.is_layered:
                 for i in range(1, len(job.results)):
                     self._add_item(job, QListWidgetItem(self._image_thumbnail(job, i), None), i)
-            if scroll_to_bottom:
-                self.scrollToBottom()
             return
 
         if not JobParams.equal_ignore_seed(self._last_job_params, job.params):
@@ -204,9 +201,6 @@ class HistoryWidget(QListWidget):
                 self._image_thumbnail(job, i) for i in range(len(job.results))
             ])
             self._add_item(job, item)
-
-        if scroll_to_bottom:
-            self.scrollToBottom()
 
     def update_step_preview(self, job: Job, image: Image):
         if job.id is None:
@@ -444,7 +438,19 @@ class HistoryWidget(QListWidget):
     def is_finished(self, job: Job):
         return job.kind in [JobKind.diffusion, JobKind.animation] and job.state is JobState.finished
 
+    def _on_scroll_changed(self, value: int):
+        if scrollbar := self.verticalScrollBar():
+            tolerance = min(4, max(0, scrollbar.singleStep() - 1))
+            self._auto_scroll = value >= scrollbar.maximum() - tolerance
+        self.update_apply_button()
+
+    def _on_scroll_range_changed(self, _min: int, max_val: int):
+        if self._auto_scroll and (scrollbar := self.verticalScrollBar()):
+            if not scrollbar.isSliderDown():
+                scrollbar.setValue(max_val)
+
     def rebuild(self):
+        self._auto_scroll = True
         self.clear()
         for job in filter(self.is_finished, self._model.jobs):
             self.add(job)
