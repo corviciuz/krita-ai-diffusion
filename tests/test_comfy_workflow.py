@@ -201,3 +201,22 @@ def test_custom_text_encoder():
     assert "CLIPLoader" in nodes
     assert nodes["CLIPLoader"]["clip_name"] == "my_custom_te.safetensors"
     assert nodes["CLIPLoader"]["type"] == "moss_image"
+
+
+def test_collect_lora_triggers_empty():
+    from ai_diffusion.backend import workflow
+    from ai_diffusion.backend.api import LoraInput
+    from ai_diffusion.files import File, FileCollection, FileFormat, FileLibrary, FileSource
+
+    loras = FileCollection()
+    loras.update(
+        [
+            File("a.safetensors", "a", FileFormat.lora, FileSource.remote),
+            File("b.safetensors", "b", FileFormat.lora, FileSource.remote, metadata={"lora_triggers": "   "}),
+            File("c.safetensors", "c", FileFormat.lora, FileSource.remote, metadata={"lora_triggers": "tag1"}),
+        ],
+        FileSource.remote,
+    )
+    files = FileLibrary(FileCollection(), loras)
+    assert workflow._collect_lora_triggers([LoraInput("a.safetensors", 1.0), LoraInput("b.safetensors", 1.0)], files) == ""
+    assert workflow._collect_lora_triggers([LoraInput("a.safetensors", 1.0), LoraInput("c.safetensors", 1.0)], files) == " tag1"

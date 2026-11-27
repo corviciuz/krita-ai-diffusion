@@ -2023,10 +2023,10 @@ def _get_sampling_lora(style: Style, is_live: bool, model_set: ModelDict, models
 def _collect_lora_triggers(loras: list[LoraInput], files: FileLibrary):
     def trigger_words(lora: LoraInput) -> str:
         if file := files.loras.find(lora.name):
-            return file.meta("lora_triggers", "")
+            return file.meta("lora_triggers", "").strip()
         return ""
 
-    result = " ".join(trigger_words(lora) for lora in loras)
+    result = " ".join(t for lora in loras if (t := trigger_words(lora)))
     return " " + result if result else ""
 
 
