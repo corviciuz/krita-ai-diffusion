@@ -110,6 +110,10 @@ async def test_install_and_run(pytestconfig, local_download_server):
     with version_file.open("w", encoding="utf-8") as f:
         f.write("1.0.42")
     server.check_install()
+    assert server.state is ServerState.stopped
+    with version_file.open("w", encoding="utf-8") as f:
+        f.write("incomplete")
+    server.check_install()
     assert server.state is ServerState.update_required
     await server.upgrade(handle_progress)
     assert server.state is ServerState.stopped and server.version == resources.version

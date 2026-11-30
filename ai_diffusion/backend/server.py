@@ -137,7 +137,7 @@ class Server:
             self.has_comfy
             and self.version is not None
             and self.version != "incomplete"
-            and (self.version != resources.version or backend_mismatch or not self.has_python)
+            and (backend_mismatch or not self.has_python)
         )
 
         if not self.has_comfy or not (self.has_python or update_required):
