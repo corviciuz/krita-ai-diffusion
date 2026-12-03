@@ -285,7 +285,9 @@ class ControlLayerList(QObject):
         self._model.layers.removed.connect(self._remove_layer)
 
     def add(self):
-        layer = self._model.layers.active
+        layer = self._model.layers.get_active()
+        if layer is None:
+            return
         if layer.type.is_filter and layer.parent_layer and not layer.parent_layer.is_root:
             layer = layer.parent_layer
         if not layer.type.is_image:
