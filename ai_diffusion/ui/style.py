@@ -155,7 +155,7 @@ class LoraItem(QWidget):
         self._select.currentIndexChanged.connect(self._select_lora)
         self._warning_icon = WarningIcon(self)
 
-        self._enabled = QCheckBox(self)
+        self._enabled = SwitchWidget(self)
         self._enabled.setChecked(True)
         self._enabled.toggled.connect(self._notify_changed)
 
