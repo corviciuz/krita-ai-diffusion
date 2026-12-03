@@ -154,8 +154,6 @@ class Server:
         ]
         self.missing_resources += missing_nodes
 
-        model_folders = [self.path, self.comfy_dir]
-        self.missing_resources += find_missing(model_folders, resources.required_models, Arch.all)
         if len(self.missing_resources) > 0:
             self.state = ServerState.missing_resources
         elif update_required:
@@ -167,6 +165,7 @@ class Server:
         else:
             self.state = ServerState.stopped
 
+        model_folders = [self.path, self.comfy_dir]
         self.missing_resources += find_missing(model_folders, resources.required_models)
         self.missing_resources += find_missing(model_folders, resources.default_checkpoints)
         self.missing_resources += find_missing(model_folders, resources.upscale_models)

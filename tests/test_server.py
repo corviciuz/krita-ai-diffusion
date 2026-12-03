@@ -94,7 +94,7 @@ async def test_install_and_run(pytestconfig, local_download_server):
             print(report.stage)
 
     await server.install(handle_progress)
-    assert server.state is ServerState.missing_resources
+    assert server.state is ServerState.stopped and len(server.missing_resources) > 0
     await server.download(workload_sd15, handle_progress)
     assert server.state is ServerState.stopped and server.version == resources.version
 
