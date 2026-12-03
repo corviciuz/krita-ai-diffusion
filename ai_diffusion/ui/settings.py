@@ -12,6 +12,7 @@ from PyQt6.QtGui import (
     QFontMetrics,
     QGuiApplication,
     QPainter,
+    QStandardItemModel,
 )
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -46,7 +47,14 @@ from ..model.connection import ConnectionState, apply_performance_preset
 from ..model.properties import Binding
 from ..model.root import collect_diagnostics, root
 from ..model.updates import UpdateState
-from ..settings import ImageFileFormat, PerformancePreset, ServerMode, Settings, settings
+from ..settings import (
+    ImageFileFormat,
+    PerformancePreset,
+    ServerMode,
+    Settings,
+    is_avif_supported,
+    settings,
+)
 from ..style import Style
 from .server import ServerWidget
 from .settings_widgets import (
@@ -888,6 +896,19 @@ class PerformanceSettings(SettingsTab):
         self._layout.addWidget(self._history_storage)
 
         self._history_format = ComboBoxSetting(Settings._history_format, parent=self)
+        if not is_avif_supported():
+            combo = self._history_format._combo
+            idx = combo.findData(ImageFileFormat.avif.name)
+            if idx >= 0:
+                combo.setItemText(idx, f"{ImageFileFormat.avif.value} ({_('install plugin')})")
+                model = cast(QStandardItemModel, combo.model())
+                if item := model.item(idx):
+                    item.setEnabled(False)
+                    item.setToolTip(
+                        _(
+                            "Install pillow-avif-plugin in C:\\Program Files\\Krita (x64)\\lib\\site-packages to enable AVIF."
+                        )
+                    )
         self._history_format.value_changed.connect(self._change_history_format)
         self._history_format.value_changed.connect(self.write)
         self._layout.addWidget(self._history_format)
@@ -974,6 +995,8 @@ class PerformanceSettings(SettingsTab):
         self._history_size.update_usage(root.active_model.jobs.memory_usage)
         self._history_storage.value = settings.history_storage
         self._history_storage.update_usage(root.get_active_model_used_storage() / (1024**2))
+        if settings.history_format is ImageFileFormat.avif and not is_avif_supported():
+            settings.history_format = ImageFileFormat.webp
         self._history_format.value = settings.history_format
         self._change_history_format()
         self._history_quality.value = settings.history_quality

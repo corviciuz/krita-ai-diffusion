@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import sys
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -621,7 +623,7 @@ class Settings(QObject):
         with open(path, "w") as file:
             file.write(json.dumps(self._values, default=encode_json, indent=4))
 
-    def load(self, path: Path | None = None):
+    def load(self, path: Path | None = None, *, avif_supported: bool | None = None):
         path = self.default_path or path
         self._migrate_legacy_settings(path)
         if not path.exists():
@@ -644,6 +646,14 @@ class Settings(QObject):
         except Exception as e:
             log.error(f"Failed to load settings: {e}")
 
+        avif_ok = is_avif_supported() if avif_supported is None else avif_supported
+        if self._values.get("history_format") is ImageFileFormat.avif and not avif_ok:
+            log.warning(
+                "AVIF plugin (pillow_avif) not found; switching history format from AVIF to WebP"
+            )
+            self._values["history_format"] = ImageFileFormat.webp
+            self.save(path)
+
     def apply_performance_preset(self, preset: PerformancePreset):
         if preset not in [PerformancePreset.custom, PerformancePreset.auto]:
             for k, v in self._performance_presets[preset]._asdict().items():
@@ -661,6 +671,19 @@ class Settings(QObject):
                     log.info(f"Migrated settings from {legacy_path} to {path}")
                 except Exception as e:
                     log.warning(f"Failed to migrate settings from {legacy_path} to {path}: {e}")
+
+
+_KRITA_SITE_PACKAGES = Path(r"C:\Program Files\Krita (x64)\lib\site-packages")
+
+
+def is_avif_supported() -> bool:
+    if importlib.util.find_spec("pillow_avif") is not None:
+        return True
+    if _KRITA_SITE_PACKAGES.is_dir() and any(
+        Path(p).resolve() == _KRITA_SITE_PACKAGES.resolve() for p in sys.path if p
+    ):
+        return (_KRITA_SITE_PACKAGES / "pillow_avif").is_dir()
+    return False
 
 
 settings = Settings()

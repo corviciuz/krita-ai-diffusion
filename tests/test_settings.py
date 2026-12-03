@@ -2,7 +2,13 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ai_diffusion.settings import PerformancePreset, ServerMode, Setting, Settings
+from ai_diffusion.settings import (
+    ImageFileFormat,
+    PerformancePreset,
+    ServerMode,
+    Setting,
+    Settings,
+)
 from ai_diffusion.style import (
     SamplerPreset,
     SamplerPresets,
@@ -285,3 +291,22 @@ def test_add_missing_custom_sampler():
     result = presets.add_missing("anri", 20, 6.0)
     assert result == "anri"
     assert presets["anri"].sampler == "anri"
+
+
+def test_avif_fallback_on_load(tmp_path: Path):
+    filepath = tmp_path / "settings.json"
+    original = Settings()
+    original.history_format = ImageFileFormat.avif
+    original.save(filepath)
+
+    loaded_ok = Settings()
+    loaded_ok.load(filepath, avif_supported=True)
+    assert loaded_ok.history_format is ImageFileFormat.avif
+
+    loaded_fallback = Settings()
+    loaded_fallback.load(filepath, avif_supported=False)
+    assert loaded_fallback.history_format is ImageFileFormat.webp
+
+    reloaded = Settings()
+    reloaded.load(filepath, avif_supported=True)
+    assert reloaded.history_format is ImageFileFormat.webp
