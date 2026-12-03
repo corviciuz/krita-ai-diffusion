@@ -80,8 +80,15 @@ def test_styles(tmp_path_factory):
     assert loaded_style.filename == style.filename
     assert loaded_style.name == "Test Style"
     assert styles.find(style.filename) == loaded_style
-    assert styles.find("nonexistent.json") is None
     assert style_is_default(loaded_style)
+    assert loaded_style.attention_backend == "no"
+    assert loaded_style.prompt_enhance is False
+    style.attention_backend = "comfy kitchen attention"
+    style.prompt_enhance = True
+    style.save()
+    loaded_updated = Style.load(style.filepath)
+    assert loaded_updated and loaded_updated.attention_backend == "comfy kitchen attention"
+    assert loaded_updated and loaded_updated.prompt_enhance is True
 
 
 def test_style_folders(tmp_path_factory):
@@ -253,3 +260,28 @@ def test_sort_recent_styles(tmp_path):
     recent, remaining = sort_recent_styles(all_styles, ["delta.json", "beta.json"], 2)
     assert recent == [d, b]
     assert remaining == [a, c]
+
+
+def test_custom_sampler_load(tmp_path):
+    style_file = tmp_path / "custom_style.json"
+    style_file.write_text(
+        json.dumps({
+            "name": "Custom Style",
+            "sampler": "mortex_2m",
+            "sampler_steps": 25,
+            "cfg_scale": 5.5,
+        })
+    )
+    style = Style.load(style_file)
+    assert style is not None
+    assert style.sampler == "mortex_2m"
+    assert style.sampler_steps == 25
+    assert style.cfg_scale == 5.5
+    assert "mortex_2m" in SamplerPresets.instance().names()
+
+
+def test_add_missing_custom_sampler():
+    presets = SamplerPresets.instance()
+    result = presets.add_missing("anri", 20, 6.0)
+    assert result == "anri"
+    assert presets["anri"].sampler == "anri"

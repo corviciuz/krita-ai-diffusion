@@ -52,6 +52,7 @@ from .server import ServerWidget
 from .settings_widgets import (
     ComboBoxSetting,
     FileListSetting,
+    SeedSetting,
     SettingsTab,
     SliderSetting,
     SpinBoxSetting,
@@ -685,6 +686,7 @@ class DiffusionSettings(SettingsTab):
         self.add("selection_blend", SliderSetting(S._selection_blend, self, 0, 100, suffix=" px"))
         self.add("selection_padding", SliderSetting(S._selection_padding, self, 0, 25, suffix=" %"))
         self.add("color_match", SwitchSetting(S._color_match, parent=self))
+        self.add("difference_mask", SwitchSetting(S._difference_mask, parent=self))
         self.add("nsfw_filter", ComboBoxSetting(S._nsfw_filter, parent=self))
 
         nsfw_settings = [(_("Disabled"), 0.0), (_("Basic"), 0.65), (_("Strict"), 0.8)]
@@ -723,7 +725,12 @@ class InterfaceSettings(SettingsTab):
             SwitchSetting(S._show_negative_prompt, (_("Show"), _("Hide")), self),
         )
         self.add("show_steps", SwitchSetting(S._show_steps, parent=self))
+        self.add(
+            "use_named_sampler_presets",
+            SwitchSetting(S._use_named_sampler_presets, parent=self),
+        )
         self.add("recent_styles_count", SpinBoxSetting(S._recent_styles_count, self, 0, 10))
+        self.add("startup_seed", SeedSetting(S._startup_seed, parent=self))
 
         self.add("tag_files", FileListSetting(S._tag_files, files=self._tag_files(), parent=self))
         tag_files = cast(FileListSetting, self._widgets["tag_files"])
@@ -743,6 +750,7 @@ class InterfaceSettings(SettingsTab):
             "generation_finished_action",
             ComboBoxSetting(S._generation_finished_action, parent=self),
         )
+        self.add("step_preview", ComboBoxSetting(S._step_preview, parent=self))
         self.add("apply_behavior", ComboBoxSetting(S._apply_behavior, parent=self))
         self.add("apply_region_behavior", ComboBoxSetting(S._apply_region_behavior, parent=self))
         self.add("apply_behavior_live", ComboBoxSetting(S._apply_behavior_live, parent=self))
@@ -750,20 +758,19 @@ class InterfaceSettings(SettingsTab):
             "apply_region_behavior_live",
             ComboBoxSetting(S._apply_region_behavior_live, parent=self),
         )
-        self.add(
-            "preview_reel_size",
-            SpinBoxSetting(S._preview_reel_size, self, 48, 128, step=8, suffix=" px"),
-        )
         self.add("new_seed_after_apply", SwitchSetting(S._new_seed_after_apply, parent=self))
         self.add("save_image_format", ComboBoxSetting(S._save_image_format, parent=self))
         self.add("save_image_metadata", SwitchSetting(S._save_image_metadata, parent=self))
+        self.add(
+            "show_full_prompt_tooltip", SwitchSetting(S._show_full_prompt_tooltip, parent=self)
+        )
         self.add("debug_dump_workflow", SwitchSetting(S._debug_dump_workflow, parent=self))
-
-        self._widgets["save_image_format"].value_changed.connect(self._update_image_format_widgets)
+        self.add("show_generation_time", SwitchSetting(S._show_generation_time, parent=self))
 
         languages = [(lang.name, lang.id) for lang in Localization.available]
         self._widgets["language"].set_items(languages)
         self.update_translation(root.connection.client_if_connected)
+        self.update_step_preview_models()
 
         for w in ["apply_region_behavior", "apply_region_behavior_live"]:
             self._widgets[w].show_label = False
@@ -771,8 +778,8 @@ class InterfaceSettings(SettingsTab):
         self._layout.addStretch()
 
     def read(self):
+        self.update_step_preview_models()
         super().read()
-        self._update_image_format_widgets()
 
     def _tag_files(self) -> list[str]:
         plugin_tags_path = util.plugin_dir / "tags"
@@ -801,9 +808,32 @@ class InterfaceSettings(SettingsTab):
         translation.set_items(languages)
         self.read()
 
-    def _update_image_format_widgets(self):
-        fmt: ImageFileFormat = self._widgets["save_image_format"].value
-        self._widgets["save_image_metadata"].enabled = fmt.extension == "png"
+    def update_step_preview_models(self):
+        widget = cast(ComboBoxSetting, self._widgets["step_preview"])
+        items = [
+            (_("Disabled"), "none"),
+            (_("Auto"), "auto"),
+            (_("Latent2RGB"), "latent2rgb"),
+        ]
+        vae_models = set()
+        if client := root.connection.client_if_connected:
+            vae_models.update(client.models.vae_approx)
+        if server := root.server:
+            if server.comfy_dir:
+                approx_dir = server.comfy_dir / "models" / "vae_approx"
+                if approx_dir.exists():
+                    vae_models.update(
+                        f.name
+                        for f in approx_dir.iterdir()
+                        if f.is_file() and not f.name.startswith(".")
+                    )
+        for name in sorted(vae_models):
+            items.append((name, name))
+        widget.set_items(items)
+        if settings.step_preview in [v for _, v in items]:
+            widget.value = settings.step_preview
+        else:
+            widget.value = "none"
 
 
 class HistorySizeWidget(QWidget):
@@ -856,6 +886,18 @@ class PerformanceSettings(SettingsTab):
         self._history_storage = HistorySizeWidget(maximum=2000, step=5, parent=self)
         self._history_storage.value_changed.connect(self.write)
         self._layout.addWidget(self._history_storage)
+
+        self._history_format = ComboBoxSetting(Settings._history_format, parent=self)
+        self._history_format.value_changed.connect(self._change_history_format)
+        self._history_format.value_changed.connect(self.write)
+        self._layout.addWidget(self._history_format)
+
+        self._history_quality = SliderSetting(
+            Settings._history_quality, self, minimum=1, maximum=100, suffix="%"
+        )
+        self._history_quality.setEnabled(False)
+        self._history_quality.value_changed.connect(self.write)
+        self._layout.addWidget(self._history_quality)
 
         add_header(self._layout, Settings._performance_preset)
         self._device_info = QLabel(self)
@@ -932,6 +974,9 @@ class PerformanceSettings(SettingsTab):
         self._history_size.update_usage(root.active_model.jobs.memory_usage)
         self._history_storage.value = settings.history_storage
         self._history_storage.update_usage(root.get_active_model_used_storage() / (1024**2))
+        self._history_format.value = settings.history_format
+        self._change_history_format()
+        self._history_quality.value = settings.history_quality
         self._multi_threading.value = settings.multi_threading
         self._batch_size.value = settings.batch_size
         self._performance_preset.setCurrentIndex(
@@ -943,9 +988,15 @@ class PerformanceSettings(SettingsTab):
         self._dynamic_caching.value = settings.dynamic_caching
         self.update_client_info()
 
+    def _change_history_format(self):
+        fmt = self._history_format.value
+        self._history_quality.setEnabled(fmt.is_lossy)
+
     def _write(self):
         settings.history_size = self._history_size.value
         settings.history_storage = self._history_storage.value
+        settings.history_format = self._history_format.value
+        settings.history_quality = int(self._history_quality.value)
         settings.multi_threading = self._multi_threading.value
         settings.batch_size = int(self._batch_size.value)
         settings.resolution_multiplier = self._resolution_multiplier.value
@@ -1175,10 +1226,10 @@ class SettingsDialog(QDialog):
         type(self)._instance = self
 
         self.setWindowTitle(_("Configure Image Diffusion"))
-        self.setMinimumSize(QSize(960, 480))
+        self.setMinimumSize(QSize(1152, 480))
         if screen := QGuiApplication.screenAt(QCursor.pos()):
             size = screen.availableSize()
-            min_w = min(size.width(), QFontMetrics(self.font()).horizontalAdvance("M") * 100)
+            min_w = min(size.width(), QFontMetrics(self.font()).horizontalAdvance("M") * 120)
             self.resize(QSize(min_w, int(size.height() * 0.8)))
 
         layout = QHBoxLayout()
@@ -1242,6 +1293,7 @@ class SettingsDialog(QDialog):
 
         root.connection.state_changed.connect(self._update_connection)
         root.connection.models_changed.connect(self.styles.update_model_lists)
+        root.connection.models_changed.connect(self.interface.update_step_preview_models)
 
     def read(self):
         self.connection.read()

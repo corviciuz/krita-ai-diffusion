@@ -40,6 +40,7 @@ class ClientEvent(Enum):
     published = 8
     output = 9
     payment_required = 10
+    step_preview = 11
 
 
 class TextOutput(NamedTuple):
@@ -78,6 +79,7 @@ class ClientMessage(NamedTuple):
     images: ImageCollection | None = None
     result: ClientOutput | None = None
     error: str | None = None
+    generation_time: float | None = None
 
 
 class User(QObject, ObservableProperties):
@@ -212,8 +214,10 @@ class ClientModels:
     def __init__(self) -> None:
         self.checkpoints: dict[str, CheckpointInfo] = {}
         self.vae: list[str] = []
+        self.text_encoders: list[str] = []
         self.loras: list[str] = []
         self.upscalers: list[str] = []
+        self.vae_approx: list[str] = []
         self.node_inputs = ComfyObjectInfo({})
         self.resources: dict[str, str | None] = {}
 
@@ -224,8 +228,10 @@ class ClientModels:
             k: CheckpointInfo.from_dict(v) for k, v in data.get("checkpoints", {}).items()
         }
         models.vae = data.get("vae", [])
+        models.text_encoders = data.get("text_encoders", [])
         models.loras = data.get("loras", [])
         models.upscalers = data.get("upscalers", [])
+        models.vae_approx = data.get("vae_approx", [])
         models.resources = data.get("resources", {})
         return models
 

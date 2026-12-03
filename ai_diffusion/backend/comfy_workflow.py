@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import zlib
 from copy import deepcopy
 from enum import Enum
@@ -22,6 +23,9 @@ class ComfyRunMode(Enum):
 class Output(NamedTuple):
     node: int
     output: int
+
+
+flux3_shift = math.log(16.0)
 
 
 T = TypeVar("T")
@@ -353,6 +357,9 @@ class ComfyWorkflow:
     ):
         self.sample_count += steps - start_at_step
 
+        if arch is Arch.flux3 and extent is not None:
+            model = self.model_sampling_flux(model, extent)
+
         if arch.is_flux_like:
             positive = self.flux_guidance(cond.positive, cfg if cfg > 1 else 3.5)
             guider = self.basic_guider(model, positive)
@@ -498,8 +505,38 @@ class ComfyWorkflow:
     def model_sampling_sd3(self, model: Output, shift=3.0):
         return self.add("ModelSamplingSD3", 1, model=model, shift=shift)
 
+    def model_sampling_flux(self, model: Output, extent: Extent):
+        # official Flux 3 recipe: mu = ln(16 megapixels), applied as a constant shift
+        return self.add(
+            "ModelSamplingFlux",
+            1,
+            model=model,
+            max_shift=flux3_shift,
+            base_shift=flux3_shift,
+            width=extent.width,
+            height=extent.height,
+        )
+
     def rescale_cfg(self, model: Output, multiplier=0.7):
         return self.add("RescaleCFG", 1, model=model, multiplier=multiplier)
+
+    def skip_layer_guidance(
+        self,
+        model: Output,
+        single_layers: str,
+        double_layers: str = "",
+        start_percent=0.0,
+        end_percent=1.0,
+    ):
+        return self.add(
+            "SkipLayerGuidanceDiTSimple",
+            1,
+            model=model,
+            double_layers=double_layers,
+            single_layers=single_layers,
+            start_percent=start_percent,
+            end_percent=end_percent,
+        )
 
     def load_checkpoint(self, checkpoint: str):
         return self.add_cached("CheckpointLoaderSimple", 3, ckpt_name=checkpoint)
@@ -528,6 +565,11 @@ class ComfyWorkflow:
         return self.add_cached(
             node, 1, clip_name1=clip_name1, clip_name2=clip_name2, clip_name3=clip_name3
         )
+
+    def clip_attention_multiply(
+        self, clip: Output, q: float, k: float, v: float, out: float
+    ):
+        return self.add("CLIPAttentionMultiply", 1, clip=clip, q=q, k=k, v=v, out=out)
 
     def load_vae(self, vae_name: str):
         return self.add_cached("VAELoader", 1, vae_name=vae_name)
@@ -586,7 +628,7 @@ class ComfyWorkflow:
         w, h = extent.width, extent.height
         if arch.is_flux_like or arch.is_qwen_like or arch in (Arch.sd3, Arch.chroma, Arch.zimage):
             return self.add("EmptySD3LatentImage", 1, width=w, height=h, batch_size=batch_size)
-        if arch.is_flux2 or arch is Arch.ernie:
+        if arch.is_flux2 or arch in (Arch.ernie, Arch.moss, Arch.fibo2):
             return self.add("EmptyFlux2LatentImage", 1, width=w, height=h, batch_size=batch_size)
         else:
             return self.add("EmptyLatentImage", 1, width=w, height=h, batch_size=batch_size)
@@ -596,6 +638,23 @@ class ComfyWorkflow:
 
     def clip_text_encode(self, clip: Output, text: str | Output):
         return self.add("CLIPTextEncode", 1, clip=clip, text=text)
+
+    def text_generate(
+        self,
+        clip: Output,
+        prompt: str | Output,
+        max_length: int = 256,
+    ):
+        return self.add_cached(
+            "TextGenerate",
+            output_count=2,
+            clip=clip,
+            prompt=prompt,
+            max_length=max_length,
+            sampling_mode="off",
+            thinking=False,
+            use_default_template=True,
+        )[0]
 
     def conditioning_area(self, conditioning: Output, area: Bounds, strength=1.0):
         return self.add(
@@ -656,6 +715,28 @@ class ComfyWorkflow:
         )
         return ConditioningOutput(pos, neg), model
 
+    def reference_multi_latent(
+        self,
+        positive: Output,
+        negative: Output,
+        vae: Output,
+        images: list[Output],
+        megapixels=1.0,
+    ):
+        """ReferenceMultiLatent: encodes reference images (image0 = <ref_image_0>) and appends
+        their latents to positive and negative conditioning - the official Flux 3 edit recipe."""
+        assert 1 <= len(images) <= 10, "Expected 1 to 10 reference images"
+        args: dict[str, Any] = {
+            "positive": positive,
+            "negative": negative,
+            "vae": vae,
+            "resolution": "keep resolution",
+        }
+        for i, image in enumerate(images):
+            args[f"images.image{i}"] = image
+        positive, negative, _ = self.add("ReferenceMultiLatent", 3, **args)
+        return ConditioningOutput(positive, negative)
+
     def reference_latent(self, conditioning: Output, latent: Output):
         return self.add("ReferenceLatent", 1, conditioning=conditioning, latent=latent)
 
@@ -704,6 +785,31 @@ class ComfyWorkflow:
         for i, image in enumerate(images):
             args[f"images.image_{i + 1}"] = image
         positive, negative, _ = self.add("TextEncodeQwenImage21", 3, **args)
+        return ConditioningOutput(positive, negative)
+
+    def text_encode_fibo2(
+        self,
+        clip: Output,
+        vae: Output | None,
+        images: list[Output] | None,
+        positive: str | Output,
+        negative: str | Output,
+        width: int = 0,
+        height: int = 0,
+    ):
+        images = [] if images is None else images
+        assert len(images) <= 4, "Fibo 2.0 supports a maximum of 4 reference images"
+        args = {
+            "clip": clip,
+            "vae": vae,
+            "prompt": positive,
+            "negative_prompt": negative,
+            "width": width,
+            "height": height,
+        }
+        for i, image in enumerate(images):
+            args[f"images.image_{i + 1}"] = image
+        positive, negative, _ = self.add("TextEncodeFibo2", 3, **args)
         return ConditioningOutput(positive, negative)
 
     def background_region(self, conditioning: Output):
@@ -921,6 +1027,9 @@ class ComfyWorkflow:
     def apply_self_attention_guidance(self, model: Output):
         return self.add("SelfAttentionGuidance", 1, model=model, scale=0.5, blur_sigma=2.0)
 
+    def model_attention_backend(self, model: Output, attention: str):
+        return self.add("ModelAttentionBackend", 1, model=model, attention=attention)
+
     def inpaint_preprocessor(self, image: Output, mask: Output, fill_black=False):
         return self.add(
             "InpaintPreprocessor", 1, image=image, mask=mask, black_pixel_for_xinsir_cn=fill_black
@@ -1036,6 +1145,10 @@ class ComfyWorkflow:
         self.sample_count += 4  # approx, actual number depends on model and image size
         return self.add("ImageUpscaleWithModel", 1, upscale_model=upscale_model, image=image)
 
+    def refine_image(self, upscale_model: Output, image: Output, extent: Extent):
+        up = self.add("ImageUpscaleWithModel", 1, upscale_model=upscale_model, image=image)
+        return self.scale_image(up, extent)
+
     def invert_image(self, image: Output):
         return self.add("ImageInvert", 1, image=image)
 
@@ -1079,6 +1192,24 @@ class ComfyWorkflow:
             reference=reference,
             exclude_mask=exclude_mask,
             strength=strength,
+        )
+
+    def difference_mask(
+        self,
+        image1: Output,
+        image2: Output,
+        threshold: float = 0.08,
+        grow: int = 8,
+        blur: int = 15,
+    ):
+        return self.add(
+            "INPAINT_DifferenceMask",
+            1,
+            image1=image1,
+            image2=image2,
+            threshold=threshold,
+            grow=grow,
+            blur=blur,
         )
 
     def crop_mask(self, mask: Output, bounds: Bounds):

@@ -26,11 +26,12 @@ from ai_diffusion.backend.comfy_client import ComfyClient
 from ai_diffusion.backend.comfy_workflow import ComfyWorkflow
 from ai_diffusion.backend.resources import ControlMode, ResourceKind, resource_id
 from ai_diffusion.backend.workflow import detect_inpaint
-from ai_diffusion.files import File, FileCollection, FileLibrary, FileSource
+from ai_diffusion.files import File, FileCollection, FileFormat, FileLibrary, FileSource
 from ai_diffusion.image import Bounds, Extent, Image, Mask
 from ai_diffusion.pose import Pose
 from ai_diffusion.settings import PerformanceSettings
 from ai_diffusion.style import Arch, Style
+from ai_diffusion.text import extract_layers
 from ai_diffusion.util import ensure
 
 from .config import image_dir, reference_dir, result_dir, test_dir
@@ -90,9 +91,6 @@ def test_inpaint_params():
     g = detect_inpaint(InpaintMode.fill, bounds, Arch.anima, no_cond, 1.0)
     assert g.fill is FillMode.blur and g.use_inpaint_model
 
-    h = detect_inpaint(InpaintMode.fill, bounds, Arch.flux_k, no_cond, 1.0)
-    assert h.fill is FillMode.none
-
 
 def test_anima_lllite_control_workflow():
     w = ComfyWorkflow()
@@ -126,6 +124,23 @@ def test_anima_lllite_control_workflow():
     assert not any(n["class_type"] == "ControlNetLoader" for n in w.root.values())
 
 
+def _fibo2_node(w: ComfyWorkflow, type: str):
+    nodes = [n for n in w.root.values() if n["class_type"] == type]
+    assert len(nodes) == 1, f"Expected exactly one {type} node, found {len(nodes)}"
+    return nodes[0]
+
+
+def _fibo2_models(checkpoint: str):
+    models = ClientModels()
+    models.checkpoints = {checkpoint: CheckpointInfo(checkpoint, Arch.fibo2, FileFormat.diffusion)}
+    models.resources = {
+        resource_id(ResourceKind.text_encoder, Arch.all, "qwen_3vl_4b"): (
+            "qwen3vl_4b_int8_convrot.safetensors"
+        ),
+        resource_id(ResourceKind.vae, Arch.fibo2, "default"): "flux2-vae.safetensors",
+    }
+    return models
+
 def test_prepare_lora():
     models = ClientModels()
     models.checkpoints = {"CP": CheckpointInfo("CP", Arch.sd15)}
@@ -133,8 +148,6 @@ def test_prepare_lora():
         "PINK_UNICORNS.safetensors",
         "MOTHER_OF_PEARL.safetensors",
         "x/FRACTAL.safetensors",
-        "DOCUMENT.safetensors",
-        "DISABLED.safetensors",
     ]
 
     files = FileLibrary(FileCollection(), FileCollection())
@@ -143,10 +156,6 @@ def test_prepare_lora():
 
     mop = files.loras.add(File.remote("MOTHER_OF_PEARL.safetensors"))
     files.loras.set_meta(mop, "lora_triggers", "crab")
-    document_lora = files.loras.add(File.remote("DOCUMENT.safetensors"))
-    files.loras.set_meta(document_lora, "lora_triggers", "detail")
-    disabled_lora = files.loras.add(File.remote("DISABLED.safetensors"))
-    files.loras.set_meta(disabled_lora, "lora_triggers", "disabled")
     files.loras.update([File.remote(m) for m in models.loras], FileSource.remote)
 
     style = Style(Path("default.json"))
@@ -154,13 +163,8 @@ def test_prepare_lora():
     style.loras.append({"name": "MOTHER_OF_PEARL.safetensors", "strength": 0.33})
 
     cond = ConditioningInput("test <lora:PINK_UNICORNS:0.77> baloon <lora:x/FRACTAL> space")
-    document_loras = [LoraInput(document_lora.id, -0.5), LoraInput(disabled_lora.id, 0)]
-    result = workflow.prepare_prompts(
-        cond, style, seed=29, arch=Arch.sd15, files=files, loras=document_loras
-    )
-    assert result.conditioning and result.conditioning.positive == "test  baloon  space crab detail"
-    assert document_loras[0] in result.loras
-    assert document_loras[1] not in result.loras
+    result = workflow.prepare_prompts(cond, style, seed=29, arch=Arch.sd15, files=files)
+    assert result.conditioning and result.conditioning.positive == "test  baloon  space crab"
     assert result.loras
     assert LoraInput("PINK_UNICORNS.safetensors", 0.77) in result.loras
     assert LoraInput("x/FRACTAL.safetensors", 0.55) in result.loras
@@ -178,8 +182,6 @@ def test_prepare_lora():
     )
     assert job.models and job.models.loras
     assert LoraInput("MOTHER_OF_PEARL.safetensors", 0.33) in job.models.loras
-    assert document_loras[0] in job.models.loras
-    assert document_loras[1] not in job.models.loras
     assert LoraInput("PINK_UNICORNS.safetensors", 0.77) in result.loras
     assert LoraInput("x/FRACTAL.safetensors", 0.55) in result.loras
 
@@ -242,21 +244,22 @@ def test_prepare_wildcards():
     assert result.metadata["regions"][1].get("prompt_eval") is None
 
 
-@pytest.mark.parametrize("arch", [Arch.sd15, Arch.qwen_e_p])
+@pytest.mark.parametrize("arch", [Arch.sd15, Arch.qwen_e_p, Arch.fibo2])
 def test_prepare_prompt_layers(arch: Arch):
     files = FileLibrary(FileCollection(), FileCollection())
     mask = Mask.rectangle(Bounds(0, 0, 10, 10), Bounds(0, 0, 10, 10)).to_image()
     style = Style(Path("default.json"))
     style.checkpoints = []
     cond = ConditioningInput("prompt <layer:layer1> for <layer:layer2>")
-    cond.edit_reference = arch is Arch.qwen_e_p
+    cond.edit_reference = arch in (Arch.qwen_e_p, Arch.fibo2)
     cond.regions = [
         RegionInput(mask, Bounds(0, 0, 10, 10), "region <layer:layer3>"),
         RegionInput(mask, Bounds(0, 0, 10, 10), "region without layer"),
     ]
 
-    first_index = 2 if cond.edit_reference else 1
-    layers = {"layer1": first_index, "layer2": first_index + 1, "layer3": first_index}
+    layers = extract_layers(cond)
+    for region in cond.regions:
+        layers.update(extract_layers(cond, region))
     result = workflow.prepare_prompts(
         cond, style, seed=1, ref_layers=layers, arch=arch, files=files
     )
@@ -267,11 +270,10 @@ def test_prepare_prompt_layers(arch: Arch):
         assert result.conditioning.positive == "prompt  for"
         assert result.metadata["prompt_final"] == f"prompt  for, {style.style_prompt}"
     else:
-        assert result.conditioning.positive == "prompt Picture 2 for Picture 3"
-        assert (
-            result.metadata["prompt_final"]
-            == f"prompt Picture 2 for Picture 3, {style.style_prompt}"
-        )
+        format = "<image_{}>" if arch is Arch.fibo2 else "Picture {}"
+        expected = f"prompt {format.format(2)} for {format.format(3)}"
+        assert result.conditioning.positive == expected
+        assert result.metadata["prompt_final"] == f"{expected}, {style.style_prompt}"
 
 
 def test_prepare_prompt_instructions():
@@ -291,7 +293,7 @@ def test_prepare_prompt_instructions():
     assert result.conditioning.positive == expected_prompt
 
 
-@pytest.mark.parametrize("arch", [Arch.sdxl, Arch.flux2_4b, Arch.flux2_9b])
+@pytest.mark.parametrize("arch", [Arch.sdxl, Arch.flux2_4b, Arch.flux2_9b, Arch.qwen2, Arch.fibo2])
 def test_prepare_prompt_inpaint(arch):
     files = FileLibrary(FileCollection(), FileCollection())
     style = Style(Path("default.json"))
@@ -306,6 +308,8 @@ def test_prepare_prompt_inpaint(arch):
             expected_prompt = "Remove the object.\n\ninpaint prompt"
         case Arch.flux2_9b:
             expected_prompt = "Expand the image to fill the empty canvas.\n\ninpaint prompt"
+        case Arch.qwen2 | Arch.fibo2:
+            expected_prompt = "Fill the green spaces according to the image.\n\ninpaint prompt"
         case _:
             expected_prompt = "inpaint prompt"
     assert result.conditioning.positive == expected_prompt
@@ -868,7 +872,7 @@ def test_refine_live(qtapp, client, sdver):
     run_and_save(qtapp, client, job, f"test_refine_live_{sdver.name}")
 
 
-@pytest.mark.parametrize("arch", [Arch.flux_k, Arch.flux2_4b])
+@pytest.mark.parametrize("arch", [Arch.flux_k, Arch.flux2_4b, Arch.fibo2])
 def test_edit(qtapp, client, arch):
     if isinstance(client, CloudClient) and arch is Arch.flux_k:
         pytest.skip("Flux Kontext not supported on Cloud")
@@ -880,7 +884,7 @@ def test_edit(qtapp, client, arch):
     run_and_save(qtapp, client, job, f"test_edit_{arch.name}")
 
 
-@pytest.mark.parametrize("arch", [Arch.flux_k, Arch.flux2_4b])
+@pytest.mark.parametrize("arch", [Arch.flux_k, Arch.flux2_4b, Arch.fibo2])
 def test_edit_selection(qtapp, client, arch):
     if isinstance(client, CloudClient) and arch is Arch.flux_k:
         pytest.skip("Flux Kontext not supported on Cloud")

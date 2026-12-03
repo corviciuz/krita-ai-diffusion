@@ -10,11 +10,11 @@ from typing import Any, NamedTuple
 
 # Version identifier for all the resources defined here. This is used as the server version.
 # It usually follows the plugin version, but not all new plugin versions also require a server update.
+
 version = "2.0.0"
 
 comfy_url = "https://github.com/comfyanonymous/ComfyUI"
 comfy_version = "9e7bef501473f86a55fa6a2a6b8eb651e0f1ceac"
-
 
 class CustomNode(NamedTuple):
     name: str
@@ -64,8 +64,8 @@ optional_custom_nodes = [
     CustomNode(
         "GGUF",
         "ComfyUI-GGUF",
-        "https://github.com/city96/ComfyUI-GGUF",
-        "01f8845bf30d89fff293c7bd50187bc59d9d53ea",
+        "https://github.com/molbal/ComfyUI-GGUF",
+        "c6e14d9c2475bb39a100f85d582e224c6e884f80",
         ["UnetLoaderGGUF", "DualCLIPLoaderGGUF"],
     ),
 ]
@@ -81,6 +81,7 @@ class Arch(Enum):
     flux_k = "Flux Kontext"
     flux2_4b = "Flux 2 Klein 4B"
     flux2_9b = "Flux 2 Klein 9B"
+    flux3 = "Flux 3"
     illu = "Illustrious"
     illu_v = "Illustrious v-prediction"
     chroma = "Chroma"
@@ -93,6 +94,7 @@ class Arch(Enum):
     ernie = "ERNIE Image"
     krea2 = "Krea 2"
     moss = "Moss"
+    fibo2 = "Fibo 2.0"
 
     auto = "Automatic"
     all = "All"
@@ -116,6 +118,8 @@ class Arch(Enum):
             return Arch.flux2_4b
         if string == "flux2_9b" or (string == "flux2" and model_type == "klein-9b"):
             return Arch.flux2_9b
+        if string == "flux3" or (string == "unknown" and "flux3" in filename):
+            return Arch.flux3
         if string == "illu":
             return Arch.illu
         if string == "illu_v":
@@ -139,8 +143,14 @@ class Arch(Enum):
             return Arch.ernie
         if string == "krea2":
             return Arch.krea2
-        if string == "moss-image":
+        if string in {"moss-image", "moss_image", "moss"} or (
+            string == "unknown" and "moss" in filename
+        ):
             return Arch.moss
+        if string in {"fibo2", "fibo-2", "fibo"} or (
+            string == "unknown" and "fibo" in filename
+        ):
+            return Arch.fibo2
         return None
 
     @staticmethod
@@ -195,6 +205,10 @@ class Arch(Enum):
         return self in [Arch.sd15, Arch.sdxl, Arch.illu, Arch.illu_v, Arch.anima]
 
     @property
+    def supports_prompt_enhance(self):
+        return True
+
+    @property
     def supports_cfg(self):
         return self not in [Arch.flux, Arch.flux_k]
 
@@ -208,7 +222,7 @@ class Arch(Enum):
 
     @property
     def supports_edit(self):  # includes text-to-image models that can also edit
-        return self.is_edit or self.is_flux2 or self is Arch.qwen2
+        return self.is_edit or self.is_flux2 or self in (Arch.qwen2, Arch.fibo2)
 
     @property
     def is_sdxl_like(self):
@@ -221,11 +235,30 @@ class Arch(Enum):
 
     @property
     def is_flux2(self):
-        return self in [Arch.flux2_4b, Arch.flux2_9b]
+        return self in [Arch.flux2_4b, Arch.flux2_9b, Arch.flux3]
 
     @property
     def is_qwen_like(self):
-        return self in [Arch.qwen, Arch.qwen_e, Arch.qwen_e_p]
+        return self in [Arch.qwen, Arch.qwen_e, Arch.qwen_e_p, Arch.qwen2]
+
+    @property
+    def has_llm_text_encoder(self):
+        return self in [
+            Arch.flux2_4b,
+            Arch.flux2_9b,
+            Arch.flux3,
+            Arch.chroma,
+            Arch.qwen,
+            Arch.qwen_e,
+            Arch.qwen_e_p,
+            Arch.qwen2,
+            Arch.anima,
+            Arch.zimage,
+            Arch.ernie,
+            Arch.krea2,
+            Arch.moss,
+            Arch.fibo2,
+        ]
 
     @property
     def text_encoders(self):
@@ -258,6 +291,10 @@ class Arch(Enum):
                 return ["qwen_3vl_4b"]
             case Arch.moss:
                 return ["qwen_35_9b"]
+            case Arch.fibo2:
+                return ["qwen_3vl_4b"]
+            case Arch.flux3:
+                return ["qwen_3vl_4b"]
             case _:
                 raise ValueError(f"Unsupported architecture: {self}")
 
@@ -271,6 +308,7 @@ class Arch(Enum):
             Arch.flux_k,
             Arch.flux2_4b,
             Arch.flux2_9b,
+            Arch.flux3,
             Arch.illu,
             Arch.illu_v,
             Arch.chroma,
@@ -283,6 +321,7 @@ class Arch(Enum):
             Arch.ernie,
             Arch.krea2,
             Arch.moss,
+            Arch.fibo2,
         ]
 
 
@@ -308,6 +347,9 @@ class UpscalerName(Enum):
     sharp = "Real_HAT_GAN_sharper.pth"
     fast_2x = "2x_DF2K_Redux_RealPLKSRLayerNorm_450k_fp16.safetensors"
     fast_4x = "4x_DF2K_Redux_RealPLKSRLayerNorm_50k_fp16.safetensors"
+    sharp_dejpeg = "2x-AnimeSharpV4_Fast_RCAN_PU.safetensors"
+    denoise_strong = "1x-Archivist_Soft.pth"
+    denoise_light = "2x_AniToon_RPLKSRS_242500.pth"
 
     @staticmethod
     def fast_x(x: float):
@@ -425,7 +467,7 @@ class ControlMode(Enum):
 
     def can_substitute_instruction(self, arch: Arch):
         """True if this control mode is covered by instruction-following edit models."""
-        if arch.is_flux2 or arch is Arch.qwen2:
+        if arch.is_flux2 or arch is Arch.qwen2 or arch is Arch.fibo2:
             return self in [
                 ControlMode.style,
                 ControlMode.composition,
@@ -827,9 +869,9 @@ search_paths: dict[str, list[str]] = {
     resource_id(ResourceKind.text_encoder, Arch.all, "qwen_3_8b"): ["qwen_3_8b", "qwen3-8b", "qwen3_8b"],
     resource_id(ResourceKind.text_encoder, Arch.all, "qwen_3_06b"): ["qwen_3_06b", "qwen3-06b", "qwen3_06b"],
     resource_id(ResourceKind.text_encoder, Arch.all, "ministral"): ["ministral-3-3b", "ministral"],
-    resource_id(ResourceKind.text_encoder, Arch.all, "qwen_3vl_4b"): ["qwen3vl_4b", "qwen_3vl_4b", "qwen3-vl-4b"],
+    resource_id(ResourceKind.text_encoder, Arch.all, "qwen_3vl_4b"): ["qwen3vl_4b", "qwen_3vl_4b", "qwen3-vl-4b", "fibo"],
     resource_id(ResourceKind.text_encoder, Arch.all, "qwen_3vl_8b"): ["qwen3vl_8b", "qwen_3vl_8b", "qwen3-vl-8b"],
-    resource_id(ResourceKind.text_encoder, Arch.all, "qwen_35_9b"): ["qwen35_9b", "qwen3.5_9b", "qwen3.5-9b", "qwen35-9b"],
+    resource_id(ResourceKind.text_encoder, Arch.all, "qwen_35_9b"): ["qwen_3.5_9b", "qwen35_9b", "qwen_35_9b", "qwen3.5-9b", "qwen3.5_9b", "qwen35-9b"],
     resource_id(ResourceKind.vae, Arch.sd15, "default"): ["vae-ft-mse-840000-ema"],
     resource_id(ResourceKind.vae, Arch.sdxl, "default"): ["sdxl_vae"],
     resource_id(ResourceKind.vae, Arch.illu, "default"): ["sdxl_vae"],
@@ -839,6 +881,7 @@ search_paths: dict[str, list[str]] = {
     resource_id(ResourceKind.vae, Arch.flux_k, "default"): ["flux-", "flux_", "flux/", "flux1", "ae.s"],
     resource_id(ResourceKind.vae, Arch.flux2_4b, "default"): ["flux2"],
     resource_id(ResourceKind.vae, Arch.flux2_9b, "default"): ["flux2"],
+    resource_id(ResourceKind.vae, Arch.flux3, "default"): ["flux2"],
     resource_id(ResourceKind.vae, Arch.chroma, "default"): ["flux-", "flux_", "flux/", "flux1", "ae.s"],
     resource_id(ResourceKind.vae, Arch.qwen, "default"): ["qwen"],
     resource_id(ResourceKind.vae, Arch.qwen_e, "default"): ["qwen"],
@@ -849,6 +892,7 @@ search_paths: dict[str, list[str]] = {
     resource_id(ResourceKind.vae, Arch.ernie, "default"): ["flux2"],
     resource_id(ResourceKind.vae, Arch.krea2, "default"): ["qwen_image"],
     resource_id(ResourceKind.vae, Arch.moss, "default"): ["flux2"],
+    resource_id(ResourceKind.vae, Arch.fibo2, "default"): ["flux2"],
 }
 # fmt: on
 
@@ -884,12 +928,16 @@ required_resource_ids = {
     ResourceId(ResourceKind.vae, Arch.zimage, "default"),
     ResourceId(ResourceKind.vae, Arch.flux2_4b, "default"),
     ResourceId(ResourceKind.vae, Arch.flux2_9b, "default"),
+    ResourceId(ResourceKind.text_encoder, Arch.flux3, "qwen_3vl_4b"),
+    ResourceId(ResourceKind.vae, Arch.flux3, "default"),
     ResourceId(ResourceKind.text_encoder, Arch.ernie, "ministral"),
     ResourceId(ResourceKind.vae, Arch.ernie, "default"),
     ResourceId(ResourceKind.text_encoder, Arch.krea2, "qwen_3vl_4b"),
     ResourceId(ResourceKind.vae, Arch.krea2, "default"),
     ResourceId(ResourceKind.text_encoder, Arch.moss, "qwen_35_9b"),
     ResourceId(ResourceKind.vae, Arch.moss, "default"),
+    ResourceId(ResourceKind.text_encoder, Arch.fibo2, "qwen_3vl_4b"),
+    ResourceId(ResourceKind.vae, Arch.fibo2, "default"),
 }
 
 recommended_resource_ids = [

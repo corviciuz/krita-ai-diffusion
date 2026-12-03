@@ -54,12 +54,6 @@ class File:
             return File.remote(self.id).name
         return self.name
 
-    @property
-    def full_name(self):
-        if self.civitai and self.civitai != "not-found":
-            return f"{self.name} {self.version or ''}".strip()
-        return self.id
-
     @staticmethod
     def remote(id: str, format=FileFormat.unknown):
         name = id.replace("\\", "/")
@@ -90,13 +84,27 @@ class File:
 
     def update(self, other: "File"):
         assert self.id == other.id, "Cannot update file with different id"
-        has_changes = self != other
+        source = self.source | other.source
+        icon = other.icon or self.icon
+        hash = other.hash or self.hash
+        path = other.path or self.path
+        size = other.size or self.size
+        icon_changed = other.icon is not None and (
+            self.icon is None or other.icon.cacheKey() != self.icon.cacheKey()
+        )
+        has_changes = (
+            source != self.source
+            or icon_changed
+            or hash != self.hash
+            or path != self.path
+            or size != self.size
+        )
         if has_changes:
-            self.source = self.source | other.source
-            self.icon = other.icon or self.icon
-            self.hash = other.hash or self.hash
-            self.path = other.path or self.path
-            self.size = other.size or self.size
+            self.source = source
+            self.icon = icon
+            self.hash = hash
+            self.path = path
+            self.size = size
         return has_changes
 
     def compute_hash(self):
@@ -116,8 +124,6 @@ class File:
 
 class FileCollection(QAbstractListModel):
     source_role = Qt.ItemDataRole.UserRole + 1
-    file_role = Qt.ItemDataRole.UserRole + 2
-    search_role = Qt.ItemDataRole.UserRole + 3
     collected = pyqtSignal()
 
     def __init__(self, database: Path | None = None, parent=None):
@@ -125,6 +131,7 @@ class FileCollection(QAbstractListModel):
 
         self._database = database
         self._files: list[File] = []
+        self._index: dict[str, int] = {}
         self.load()
 
     def rowCount(self, parent: QModelIndex | None = None):
@@ -139,30 +146,47 @@ class FileCollection(QAbstractListModel):
                     return item.display_name
                 case Qt.ItemDataRole.DecorationRole:
                     return item.icon
-                case Qt.ItemDataRole.UserRole | Qt.ItemDataRole.ToolTipRole:
+                case Qt.ItemDataRole.UserRole:
                     return item.id
+                case Qt.ItemDataRole.ToolTipRole:
+                    return item.meta("lora_triggers")
                 case FileCollection.source_role:
                     return item.source.value
-                case FileCollection.file_role:
-                    return item
-                case FileCollection.search_role:
-                    return f"{item.display_name}\n{item.id}"
                 case _:
                     return None
 
-    def extend(self, input_files: Sequence[File]):
-        if len(input_files) == 0:
+    def _emit_changed_ranges(self, indices: list[int]):
+        if not indices:
             return
-
-        existing = {f.id: (i, f) for i, f in enumerate(self._files)}
-        new_files = []
-        for f in input_files:
-            if lookup := existing.get(f.id):
-                idx, existing_file = lookup
-                if existing_file.update(f):
-                    self.dataChanged.emit(self.index(idx), self.index(idx))
+        indices.sort()
+        start = prev = indices[0]
+        for idx in indices[1:]:
+            if idx == prev + 1:
+                prev = idx
             else:
+                self.dataChanged.emit(self.index(start), self.index(prev))
+                start = prev = idx
+        self.dataChanged.emit(self.index(start), self.index(prev))
+
+    def extend(self, input_files: Sequence[File], *, _save: bool = True):
+        if len(input_files) == 0:
+            return False
+
+        changed_indices: list[int] = []
+        new_files: list[File] = []
+        base = len(self._files)
+        for f in input_files:
+            if (idx := self._index.get(f.id)) is not None:
+                if idx < base:
+                    if self._files[idx].update(f):
+                        changed_indices.append(idx)
+                else:
+                    new_files[idx - base].update(f)
+            else:
+                self._index[f.id] = base + len(new_files)
                 new_files.append(f)
+
+        self._emit_changed_ranges(changed_indices)
 
         if len(new_files) > 0:
             end = len(self._files)
@@ -170,36 +194,47 @@ class FileCollection(QAbstractListModel):
             self._files.extend(new_files)
             self.endInsertRows()
 
-        self.save()
+        has_changes = bool(changed_indices or new_files)
+        if _save and has_changes:
+            self.save()
         self.collected.emit()
+        return has_changes
 
     def remove(self, index: int):
         self.beginRemoveRows(QModelIndex(), index, index)
-        del self._files[index]
+        removed = self._files.pop(index)
+        self._index.pop(removed.id, None)
+        for i in range(index, len(self._files)):
+            self._index[self._files[i].id] = i
         self.endRemoveRows()
         self.save()
 
     def update(self, new_files: Sequence[File], source: FileSource):
         new_ids = {f.id for f in new_files}
+        changed_indices: list[int] = []
         for i, f in enumerate(self._files):
             if source in f.source and f.id not in new_ids:
                 f.source = f.source & (~source)
-                self.dataChanged.emit(self.index(i), self.index(i))
+                changed_indices.append(i)
+        self._emit_changed_ranges(changed_indices)
 
-        self.extend(new_files)
+        if self.extend(new_files, _save=False) or changed_indices:
+            self.save()
 
     def add(self, file: File):
         self.extend([file])
         return file
 
     def find(self, id: str):
-        return next((f for f in self if f.id == id), None)
+        idx = self._index.get(id)
+        return self._files[idx] if idx is not None else None
 
     def find_local(self, id: str):
-        return next((f for f in self if f.id == id and FileSource.local in f.source), None)
+        f = self.find(id)
+        return f if f is not None and FileSource.local in f.source else None
 
     def find_index(self, id: str):
-        return next((i for i, f in enumerate(self) if f.id == id), -1)
+        return self._index.get(id, -1)
 
     def set_meta(self, file: File, key: str, value: Any):
         if not file.metadata:
@@ -246,7 +281,7 @@ class FileCollection(QAbstractListModel):
             return
         try:
             data = read_json_with_comments(self._database)
-            self.extend([File.from_dict(f) for f in data])
+            self.extend([File.from_dict(f) for f in data], _save=False)
             log.info(f"Loaded {len(self)} model files from {self._database}")
             self._remove_missing_files()
         except Exception as e:
@@ -358,12 +393,6 @@ class LoraInfoWorker:
                 self.files.set_meta(file, "lora_triggers", ", ".join(info["trainedWords"]))
             self.files.notify(file)
             log.info(f"Civitai LoRA collected: {file.name} {file.version}, id {file.civitai}")
-            images = info.get("images", [])
-            if images and not file.image and settings.civitai_collection:
-                data = await self._requests.download(images[0]["url"], timeout=30)
-                # A custom preview set while the download was pending takes precedence.
-                if not file.image:
-                    self.files.set_image(file, QImage.fromData(data))
         except NetworkError as e:
             if e.status == 404 and file.civitai is None:
                 file.civitai = "not-found"
@@ -432,8 +461,6 @@ class FileFilter(QSortFilterProxyModel):
         super().__init__(parent)
         self._available_only = False
         self._name_prefix = ""
-        self._arch = Arch.auto
-        self._excluded_files: set[str] = set()
         self.setSourceModel(source)
         self.setSortCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.sort(0)
@@ -456,24 +483,6 @@ class FileFilter(QSortFilterProxyModel):
         self._name_prefix = value
         self.invalidateFilter()
 
-    @property
-    def arch(self):
-        return self._arch
-
-    @arch.setter
-    def arch(self, value: Arch):
-        self._arch = value
-        self.invalidateFilter()
-
-    @property
-    def excluded_files(self):
-        return self._excluded_files
-
-    @excluded_files.setter
-    def excluded_files(self, value: set[str]):
-        self._excluded_files = value.copy()
-        self.invalidateFilter()
-
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex):
         if src := self.sourceModel():
             index = src.index(source_row, 0, source_parent)
@@ -484,16 +493,6 @@ class FileFilter(QSortFilterProxyModel):
             if self._name_prefix:
                 name = src.data(index)
                 if not name.startswith(self._name_prefix):
-                    return False
-            if self._excluded_files or self._arch not in (Arch.auto, Arch.all):
-                file: File = src.data(index, FileCollection.file_role)
-                if file.id in self._excluded_files:
-                    return False
-                if (
-                    file.arch not in (None, Arch.auto, Arch.all)
-                    and self._arch not in (Arch.auto, Arch.all)
-                    and not Arch.is_compatible(file.arch, self._arch)
-                ):
                     return False
         return True
 

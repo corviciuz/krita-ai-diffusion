@@ -55,16 +55,10 @@ class Document(QObject):
     ) -> tuple[Mask, Bounds] | tuple[None, None]:
         raise NotImplementedError
 
-    def get_image_bytes(
-        self, bounds: Bounds | None = None, exclude_layers: list[Layer] | None = None
-    ) -> tuple[QByteArray, Bounds]:
-        raise NotImplementedError
-
     def get_image(
         self, bounds: Bounds | None = None, exclude_layers: list[Layer] | None = None
     ) -> Image:
-        data, bounds = self.get_image_bytes(bounds, exclude_layers)
-        return Image.from_packed_bytes(data, bounds.extent)
+        raise NotImplementedError
 
     def resize(self, extent: Extent):
         raise NotImplementedError
@@ -236,34 +230,23 @@ class KritaDocument(Document):
         data = selection.pixelData(*bounds)
         return Mask(bounds, data), original_bounds
 
-    def get_image_bytes(
-        self, bounds: Bounds | None = None, exclude_layers: list[Layer] | None = None
-    ):
-        excluded = self._exclude_layers(exclude_layers)
-        bounds = bounds or Bounds(0, 0, self._doc.width(), self._doc.height())
-        data = self._doc.pixelData(*bounds)
-        self._restore_layers(excluded)
-        return data, bounds
-
     def get_image(self, bounds: Bounds | None = None, exclude_layers: list[Layer] | None = None):
-        data, bounds = self.get_image_bytes(bounds, exclude_layers)
-        return Image.from_packed_bytes(data, bounds.extent)
-
-    def _exclude_layers(self, exclude_layers):
         excluded: list[Layer] = []
         if exclude_layers:
-            for layer in filter(lambda layer: layer.is_visible, exclude_layers):
+            for layer in filter(lambda l: l.is_visible, exclude_layers):
                 layer.hide()
                 excluded.append(layer)
-        if excluded:
+        if len(excluded) > 0:
             self._doc.refreshProjection()
-        return excluded
 
-    def _restore_layers(self, excluded: list[Layer]):
+        bounds = bounds or Bounds(0, 0, self._doc.width(), self._doc.height())
+        img = Image.from_packed_bytes(self._doc.pixelData(*bounds), bounds.extent)
+
         for layer in excluded:
             layer.show()
-        if excluded:
+        if len(excluded) > 0:
             self._doc.refreshProjection()
+        return img
 
     def resize(self, extent: Extent):
         res = self._doc.resolution()

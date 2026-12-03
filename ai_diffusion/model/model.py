@@ -13,7 +13,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
-from PyQt6.QtCore import QObject, QUuid, pyqtSignal
+from PyQt6.QtCore import QMetaObject, QObject, Qt, QTimer, QUuid, pyqtSignal
+from PyQt6.QtGui import QBrush, QColor, QPainter
 
 from .. import eventloop, util
 from ..backend import resolution, workflow
@@ -21,11 +22,11 @@ from ..backend.api import (
     ConditioningInput,
     ControlInput,
     CustomWorkflowInput,
+    FillMode,
     ImageInput,
     InpaintContext,
     InpaintMode,
     InpaintParams,
-    LoraInput,
     SamplingInput,
     UpscaleInput,
     WorkflowInput,
@@ -58,11 +59,11 @@ from ..settings import (
     settings,
 )
 from ..style import Arch, Style, Styles
-from ..text import create_ai_generated_xmp, create_img_metadata
-from ..util import clamp, ensure, is_one, trim_text, unique
+from ..text import create_ai_generated_xmp, create_img_metadata, create_prompt_xmp, extract_layers
+from ..util import PluginError, clamp, ensure, is_one, trim_text, unique
 from ..util import client_logger as log
 from .connection import Connection, ConnectionState
-from .control import ControlLayer, ControlLayerList
+from .control import ControlLayer
 from .custom_workflow import (
     CustomGenerationMode,
     CustomWorkspace,
@@ -83,6 +84,7 @@ class QueueMode(Enum):
 class Workspace(Enum):
     generation = 0
     upscaling = 1
+    live = 2
     animation = 3
     custom = 4
 
@@ -90,12 +92,6 @@ class Workspace(Enum):
 class ProgressKind(Enum):
     generation = 0
     upload = 1
-
-
-class MaskSource(Enum):
-    none = 0
-    selection = 1
-    region = 2
 
 
 class ErrorKind(Enum):
@@ -137,10 +133,8 @@ class DocumentModel(QObject, ObservableProperties):
 
     workspace = Property(Workspace.generation, setter="set_workspace", persist=True)
     style = Property(Styles.list().default, setter="set_style", persist=True)
-    edit_style = Property(Styles.list().default_edit, setter="set_edit_style", persist=True)
     strength = Property(1.0, persist=True)
-    loras = Property(list[LoraInput](), persist=True)
-    mask_source = Property(MaskSource.selection, persist=True)
+    region_only = Property(False, persist=True)
     edit_mode = Property(False, persist=True)
     batch_count = Property(1, persist=True)
     seed = Property(0, persist=True)
@@ -154,11 +148,8 @@ class DocumentModel(QObject, ObservableProperties):
 
     workspace_changed = pyqtSignal(Workspace)
     style_changed = pyqtSignal(Style)
-    edit_style_changed = pyqtSignal(Style)
-    active_style_changed = pyqtSignal(Style)
     strength_changed = pyqtSignal(float)
-    loras_changed = pyqtSignal(list)
-    mask_source_changed = pyqtSignal(MaskSource)
+    region_only_changed = pyqtSignal(bool)
     edit_mode_changed = pyqtSignal(bool)
     batch_count_changed = pyqtSignal(int)
     seed_changed = pyqtSignal("qlonglong")  # C int would truncate seeds above 2**31
@@ -176,20 +167,25 @@ class DocumentModel(QObject, ObservableProperties):
         self._doc = document
         self._connection = connection
         self._layer: Layer | None = None
-        self.generate_seed()
+        self._pending_step_preview: tuple[Job, Image] | None = None
+        self._step_preview_timer = QTimer(self)
+        self._step_preview_timer.setSingleShot(True)
+        self._step_preview_timer.setInterval(200)
+        self._step_preview_timer.timeout.connect(self._flush_step_preview_canvas)
+        if settings.startup_seed > 0:
+            self.seed = settings.startup_seed
+            self.fixed_seed = True
+        else:
+            self.generate_seed()
         self.jobs = JobQueue()
         self.regions = RootRegion(self)
-        self.control = ControlLayerList(self)
+        self.edit_regions = RootRegion(self)
         self.inpaint = CustomInpaint()
         self.upscale = UpscaleWorkspace(self)
         self.live = LiveWorkspace(self)
         self.animation = AnimationWorkspace(self)
         self.custom = CustomWorkspace(workflows, self._generate_custom, self.jobs)
-        self._style_connection = self.style.changed.connect(self._handle_style_changed)
-        self._edit_style_connection = self.edit_style.changed.connect(
-            self._handle_edit_style_changed
-        )
-        self.edit_mode_changed.connect(self._update_active_style)
+        self._style_connection: QMetaObject.Connection | None = None
 
         self.jobs.selection_changed.connect(self.update_preview)
         connection.state_changed.connect(self._init_on_connect)
@@ -203,17 +199,8 @@ class DocumentModel(QObject, ObservableProperties):
             return
         if client := self._connection.client_if_connected:
             styles = filter_supported_styles(Styles.list().filtered(), client)
-            generation_styles = [s for s in styles if not resolve_arch(s, client).is_edit]
-            edit_styles = [s for s in styles if resolve_arch(s, client).supports_edit]
-            if resolve_arch(self.style, client).is_edit:
-                self.edit_style = self.style
-                self.style = next(s for s in Styles.list() if not resolve_arch(s, client).is_edit)
-                self.edit_mode = True
-            if self.style not in generation_styles and generation_styles:
-                self.style = generation_styles[0]
-            if self.edit_style not in edit_styles and edit_styles:
-                self.edit_style = edit_styles[0]
-            self._update_active_style()
+            if self.style not in styles and len(styles) > 0:
+                self.style = styles[0]
             if self.upscale.upscaler == "":
                 self.upscale.upscaler = client.models.default_upscaler
 
@@ -252,32 +239,6 @@ class DocumentModel(QObject, ObservableProperties):
         )
         eventloop.run(_report_errors(self, jobs))
 
-    def get_generation_context(self):
-        workflow_kind = WorkflowKind.generate
-        if self.strength < 1.0 or self.is_editing:
-            workflow_kind = WorkflowKind.refine
-        extent = self._doc.extent
-        bounds = Bounds(0, 0, *extent)
-        mask: Mask | None = None
-        selection_bounds: Bounds | None = None
-
-        smod = get_selection_modifiers(self.arch, self.inpaint.mode, self.strength)
-        if self.mask_source is MaskSource.selection:
-            mask, selection_bounds = self._doc.create_mask_from_selection(smod)
-            if mask is not None:
-                bounds = compute_bounds(extent, mask.bounds, workflow_kind)
-                bounds = self.inpaint.get_context(self, mask.bounds) or bounds
-        elif self.mask_source is MaskSource.region:
-            layer = self.regions.get_active_region_layer(use_parent=False)
-            if not layer.is_root:
-                mask = get_region_inpaint_mask(layer, extent)
-                selection_bounds = mask.bounds
-                bounds = self.inpaint.get_context(self, mask.bounds) or mask.bounds
-        if mask:
-            params = calc_selection_pre_process(selection_bounds, smod)
-            return bounds, mask, params
-        return bounds, None, None
-
     def _prepare_workflow(self, dryrun=False):
         arch = self.arch
         workflow_kind = WorkflowKind.generate
@@ -285,34 +246,44 @@ class DocumentModel(QObject, ObservableProperties):
         if strength < 1.0 or self.is_editing:
             workflow_kind = WorkflowKind.refine
         client = self._connection.client
+        image = None
         inpaint_mode: InpaintMode | None = None
         inpaint = None
-        regions = self.regions
+        extent = self._doc.extent
+        regions = self.active_regions
         region_layer = None
 
-        bounds, mask, selection_params = self.get_generation_context()
-        if mask:
-            if self.mask_source is MaskSource.selection:
-                inpaint_mode = self.resolve_inpaint_mode()
-            elif self.mask_source is MaskSource.region:
-                region_layer = regions.get_active_region_layer(use_parent=False)
+        smod = get_selection_modifiers(arch, self.inpaint.mode, strength)
+        mask, selection_bounds = self._doc.create_mask_from_selection(smod)
+        bounds = Bounds(0, 0, *extent)
+        if mask is None:  # Check for region inpaint
+            region_layer = regions.get_active_region_layer(use_parent=not self.region_only)
+            if not region_layer.is_root:
+                mask = get_region_inpaint_mask(region_layer, extent)
+                bounds = mask.bounds
                 inpaint_mode = InpaintMode.add_object
+        else:  # Selection inpaint or refine
+            bounds = compute_bounds(extent, mask.bounds if mask else None, workflow_kind)
+            bounds = self.inpaint.get_context(self, mask) or bounds
+            inpaint_mode = self.resolve_inpaint_mode()
 
         if not dryrun:
-            conditioning, job_regions, ref_layers = process_regions(regions, bounds, region_layer)
+            conditioning, job_regions = process_regions(regions, bounds, region_layer)
             conditioning.language = self.prompt_translation_language
         else:
-            conditioning, job_regions, ref_layers = ConditioningInput("", ""), [], {}
+            conditioning, job_regions = ConditioningInput("", ""), []
 
         seed = self.seed if self.fixed_seed else workflow.generate_seed()
-        conditioning.edit_reference = self.is_editing
+        ref_layers: dict[str, int] | None = None
+        if not dryrun:
+            conditioning, ref_layers = self._add_reference_layers(conditioning)
+
         original_conditioning = conditioning
         inpaint_instruction = inpaint_mode if is_one(strength) else None
         conditioning, loras, prompt_meta = workflow.prepare_prompts(
-            conditioning, self.active_style, seed, arch, inpaint_instruction, ref_layers, self.loras
+            conditioning, self.style, seed, arch, inpaint_instruction, ref_layers
         )
 
-        image = None
         if mask is not None or workflow_kind is WorkflowKind.refine:
             image = self._get_current_image(bounds) if not dryrun else DummyImage(bounds.extent)
 
@@ -324,16 +295,18 @@ class DocumentModel(QObject, ObservableProperties):
 
             bounds, mask.bounds = compute_relative_bounds(bounds, mask.bounds)
 
-            assert inpaint_mode is not None and selection_params is not None
-            inpaint = workflow.detect_inpaint(
-                inpaint_mode, mask.bounds, arch, conditioning, strength
-            )
-            inpaint = self.inpaint.apply_overrides(inpaint)
-            inpaint = selection_params.apply_to(inpaint)
+            assert inpaint_mode is not None
+            if inpaint_mode is InpaintMode.custom:
+                inpaint = self.inpaint.get_params(mask, self.is_editing)
+            else:
+                inpaint = workflow.detect_inpaint(
+                    inpaint_mode, mask.bounds, arch, conditioning, strength
+                )
+            inpaint = calc_selection_pre_process(inpaint, selection_bounds, smod)
 
         input = workflow.prepare(
             workflow_kind,
-            image or self._doc.extent,
+            image or extent,
             conditioning,
             self.active_style,
             seed,
@@ -349,11 +322,22 @@ class DocumentModel(QObject, ObservableProperties):
         job_name = prompt_meta.get("prompt_eval", prompt_meta["prompt"])
         job_params = JobParams(bounds, job_name, regions=job_regions)
         job_params.set_style(self.active_style, ensure(input.models).checkpoint)
-        job_params.set_control(self.control)
+        job_params.set_control(regions.control)
         job_params.inpaint_mode = inpaint_mode
         job_params.ref_layers = ref_layers
         job_params.metadata.update(prompt_meta)
-        job_params.metadata["loras"] = [{"name": l.name, "weight": l.strength} for l in loras]
+        job_params.metadata["loras"] = [
+            {
+                "name": l.name,
+                "trigger": (
+                    file.meta("lora_triggers", "")
+                    if (file := FileLibrary.instance().loras.find(l.name))
+                    else ""
+                ),
+                "weight": l.strength,
+            }
+            for l in loras
+        ]
         job_params.metadata["strength"] = strength
         return input, job_params, original_conditioning
 
@@ -369,7 +353,6 @@ class DocumentModel(QObject, ObservableProperties):
         sampling = ensure(input.sampling)
         params.has_mask = input.images is not None and input.images.hires_mask is not None
         params.workflow_kind = input.kind
-        params.result_count = input.batch_count
         queue_mode = queue_mode or self.queue_mode
 
         if queue_mode is QueueMode.replace:
@@ -385,12 +368,11 @@ class DocumentModel(QObject, ObservableProperties):
                 if original_cond:  # re-evaluate wildcards in prompts after the seed change
                     next_prompt = workflow.prepare_prompts(
                         original_cond,
-                        self.active_style,
+                        self.style,
                         seed,
                         self.arch,
                         params.inpaint_mode,
                         params.ref_layers,
-                        loras=self.loras,
                     )
                     input.conditioning = next_prompt.conditioning
                     params.metadata = params.metadata | next_prompt.metadata
@@ -399,7 +381,7 @@ class DocumentModel(QObject, ObservableProperties):
             await self._enqueue_job(job, input, front=queue_mode is QueueMode.front)
 
         if self.workspace is not Workspace.custom:
-            self._track_style_usage(self.active_style)
+            self._track_style_usage(self.style)
 
     async def _enqueue_job(self, job: Job, input: WorkflowInput, front: bool = False):
         if not self.jobs.any_executing():
@@ -423,9 +405,7 @@ class DocumentModel(QObject, ObservableProperties):
             sys_prompt = "Enhance image quality. Preserve original content."
 
         if params.use_prompt and not dryrun:
-            conditioning, job_regions, _ref_layers = process_regions(
-                self.regions, bounds, min_coverage=0
-            )
+            conditioning, job_regions = process_regions(self.regions, bounds, min_coverage=0)
             conditioning.language = self.prompt_translation_language
             for region in job_regions:
                 region.bounds = Bounds.scale(region.bounds, params.factor)
@@ -442,13 +422,12 @@ class DocumentModel(QObject, ObservableProperties):
                 WorkflowKind.upscale_tiled,
                 image,
                 conditioning,
-                self.active_style,
+                self.style,
                 params.seed,
                 client.models,
                 FileLibrary.instance(),
                 self._performance_settings(client),
                 strength=params.strength,
-                loras=[copy(l) for l in self.loras if l.strength != 0],
                 upscale_factor=params.factor,
                 upscale=params.upscale,
             )
@@ -493,14 +472,14 @@ class DocumentModel(QObject, ObservableProperties):
         eventloop.run(_report_errors(self, self._generate_live(input, job_params)))
 
     def _prepare_live_workflow(self):
-        strength = self.strength
+        strength = self.live.strength
         workflow_kind = WorkflowKind.generate
         if strength < 1.0 or self.is_editing:
             workflow_kind = WorkflowKind.refine
         client = self._connection.client
         min_mask_size = 512 if self.arch is Arch.sd15 else 800
         extent = self._doc.extent
-        regions = self.regions
+        regions = self.active_regions
         region_layer = None
         job_regions: list[JobRegion] = []
         inpaint = InpaintParams(InpaintMode.fill, Bounds(0, 0, *extent))
@@ -508,7 +487,7 @@ class DocumentModel(QObject, ObservableProperties):
         image = None
         smod = get_selection_modifiers(self.arch, inpaint.mode, strength, min_mask_size)
         mask, selection_bounds = self._doc.create_mask_from_selection(smod)
-        inpaint = calc_selection_pre_process(selection_bounds, smod).apply_to(inpaint)
+        inpaint = calc_selection_pre_process(inpaint, selection_bounds, smod)
 
         bounds = Bounds(0, 0, *self._doc.extent)
         region_layer = regions.get_active_region_layer(use_parent=False)
@@ -525,31 +504,24 @@ class DocumentModel(QObject, ObservableProperties):
         if mask is not None or workflow_kind is WorkflowKind.refine:
             image = self._get_current_image(bounds, exclude_internal=False)
 
-        conditioning, job_regions, ref_layers = process_regions(regions, bounds)
+        conditioning, job_regions = process_regions(regions, bounds)
         conditioning.language = self.prompt_translation_language
-        conditioning.edit_reference = self.is_editing
+        conditioning, ref_layers = self._add_reference_layers(conditioning)
         conditioning, loras, _ = workflow.prepare_prompts(
-            conditioning,
-            self.active_style,
-            self.seed,
-            self.arch,
-            None,
-            ref_layers,
-            self.loras,
-            is_live=True,
+            conditioning, self.style, self.seed, self.arch, None, ref_layers, is_live=True
         )
 
         input = workflow.prepare(
             workflow_kind,
             image or bounds.extent,
             conditioning,
-            self.active_style,
+            self.style,
             self.seed,
             client.models,
             FileLibrary.instance(),
             self._performance_settings(client),
             mask=mask,
-            strength=self.strength,
+            strength=self.live.strength,
             loras=loras,
             inpaint=inpaint if mask else None,
             is_live=True,
@@ -595,7 +567,7 @@ class DocumentModel(QObject, ObservableProperties):
 
             style_node = next(wf.find(type="ETN_KritaStyleAndPrompt"), None)
             if style_node is not None:
-                style = self.active_style
+                style = self.style
                 is_live = style_node.input("sampler_preset", "auto") == "live"
                 custom_input.models = style.get_models(client.models.checkpoints)
                 custom_input.sampling = workflow.sampling_from_style(style, 1.0, is_live)
@@ -609,10 +581,19 @@ class DocumentModel(QObject, ObservableProperties):
                     custom_input.models.loras + prepared.loras, key=lambda l: l.name
                 )
 
-                job_params.set_style(self.active_style, custom_input.models.checkpoint)
+                job_params.set_style(self.style, custom_input.models.checkpoint)
                 metadata.update(prepared.metadata)
                 metadata["loras"] = [
-                    {"name": l.name, "weight": l.strength} for l in custom_input.models.loras
+                    {
+                        "name": l.name,
+                        "trigger": (
+                            file.meta("lora_triggers", "")
+                            if (file := FileLibrary.instance().loras.find(l.name))
+                            else ""
+                        ),
+                        "weight": l.strength,
+                    }
+                    for l in custom_input.models.loras
                 ]
 
             input = WorkflowInput(
@@ -640,27 +621,22 @@ class DocumentModel(QObject, ObservableProperties):
         else:
             return input
 
-    def _current_image_exclusions(self):
-        exclude = [c.layer for c in self.control.all if not c.mode.is_part_of_image]
-        if self._layer:
-            exclude.append(self._layer)
-        return exclude
+    def _get_current_image(self, bounds: Bounds, exclude_internal=True):
+        exclude = []
+        if exclude_internal:
+            exclude = [  # exclude control layers from projection
+                c.layer for c in self.regions.control if not c.mode.is_part_of_image
+            ]
+            if self._layer:  # exclude preview layer
+                exclude.append(self._layer)
 
-    def _validate_current_image(self, exclude: list[Layer]):
         if not any(l.is_visible and l not in exclude for l in self.layers.images):
             warning = _(
                 "Tried to capture the current image, but there are no visible layers! Preview and control layers are not considered to be part of the input image."
             )
             raise ValueError(warning)
 
-    def get_current_image_bytes(self, bounds: Bounds, exclude_internal=True):
-        exclude = self._current_image_exclusions() if exclude_internal else []
-        self._validate_current_image(exclude)
-        return self._doc.get_image_bytes(bounds, exclude_layers=exclude)
-
-    def _get_current_image(self, bounds: Bounds, exclude_internal=True):
-        data, bounds = self.get_current_image_bytes(bounds, exclude_internal)
-        return Image.from_packed_bytes(data, bounds.extent)
+        return self._doc.get_image(bounds, exclude_layers=exclude)
 
     def generate_control_layer(self, control: ControlLayer):
         doc = self.document
@@ -721,6 +697,25 @@ class DocumentModel(QObject, ObservableProperties):
             self.jobs.notify_started(job)
             self.progress_kind = ProgressKind.generation
             self.progress = message.progress
+        elif message.event is ClientEvent.step_preview:
+            if message.images and len(message.images) > 0:
+                preview_image = message.images[0]
+                job.step_preview = preview_image
+                auto_selected = False
+                if (
+                    job.id
+                    and self._layer is None
+                    and not self.jobs.selection
+                    and settings.step_preview != "none"
+                    and settings.generation_finished_action is GenerationFinishedAction.preview
+                ):
+                    self.jobs.select(job.id, 0)
+                    auto_selected = True
+                self.jobs.step_preview_updated.emit(job, preview_image)
+                if not auto_selected and self.jobs.selection and self.jobs.selection[0].job == job.id:
+                    self._pending_step_preview = (job, preview_image)
+                    if not self._step_preview_timer.isActive():
+                        self._step_preview_timer.start()
         elif message.event is ClientEvent.upload:
             self.jobs.notify_started(job)
             self.progress_kind = ProgressKind.upload
@@ -730,6 +725,7 @@ class DocumentModel(QObject, ObservableProperties):
         elif message.event is ClientEvent.finished:
             if message.error:  # successful jobs may have encountered some warnings
                 self.report_error(Error.from_string(message.error, ErrorKind.warning))
+            job.generation_time = message.generation_time
             if message.images:
                 self.jobs.set_results(job, message.images)
             if job.kind is JobKind.control_layer:
@@ -749,6 +745,10 @@ class DocumentModel(QObject, ObservableProperties):
             self.report_error(Error(ErrorKind.insufficient_funds, message.error, message.result))
 
     def _finish_job(self, job: Job, event: ClientEvent):
+        if self._pending_step_preview and self._pending_step_preview[0] is job:
+            self._pending_step_preview = None
+            self._step_preview_timer.stop()
+
         if job.kind is JobKind.upscaling:
             self.upscale.set_in_progress(False)
 
@@ -758,13 +758,44 @@ class DocumentModel(QObject, ObservableProperties):
 
             if job.id and job.kind in [JobKind.diffusion, JobKind.animation]:
                 action = settings.generation_finished_action
-                if action is GenerationFinishedAction.preview and self._layer is None:
-                    self.jobs.select(job.id, 0)
+                if action is GenerationFinishedAction.preview:
+                    if self._layer is None:
+                        self.jobs.select(job.id, 0)
+                    elif self.jobs.selection and self.jobs.selection[0].job == job.id:
+                        self.show_preview(job.id, 0)
                 elif action is GenerationFinishedAction.apply:
                     self.apply_generated_result(job.id, 0)
         else:
             self.jobs.notify_cancelled(job)
             self.progress = 0
+
+    def _flush_step_preview_canvas(self):
+        pending = self._pending_step_preview
+        self._pending_step_preview = None
+        if pending is None:
+            return
+        job, preview_image = pending
+        if (
+            job.state is JobState.executing
+            and self.jobs.selection
+            and self.jobs.selection[0].job == job.id
+        ):
+            self._update_step_preview_canvas(job, preview_image)
+
+    def _update_step_preview_canvas(self, job: Job, preview_image: Image):
+        if job.kind is JobKind.animation:
+            return
+        name = f"[Preview] {trim_text(job.params.name, 77)}"
+        scaled = Image.scale(preview_image, job.params.bounds.extent)
+        bounds = Bounds(*job.params.bounds.offset, *scaled.extent)
+        if self._layer and self._layer.was_removed:
+            self._layer = None
+        if self._layer is not None:
+            self._layer.name = name
+            self._layer.write_pixels(scaled, bounds, make_visible=False)
+        else:
+            self._layer = self.layers.create(name, scaled, bounds, make_active=False)
+            self._layer.is_locked = True
 
     def update_preview(self):
         if selection := self.jobs.selection:
@@ -779,7 +810,13 @@ class DocumentModel(QObject, ObservableProperties):
             return  # don't show animation preview on canvas (it's slow and clumsy)
 
         name = f"[{name_prefix}] {trim_text(job.params.name, 77)}"
-        image = job.results[index]
+        if job.state is JobState.executing and job.step_preview is not None:
+            image = Image.scale(job.step_preview, job.params.bounds.extent)
+        elif len(job.results) > index:
+            image = job.results[index]
+        else:
+            return
+
         bounds = Bounds(*job.params.bounds.offset, *image.extent)
         if self._layer and self._layer.was_removed:
             self._layer = None  # layer was removed by user
@@ -895,9 +932,7 @@ class DocumentModel(QObject, ObservableProperties):
             name, region_image, region_bounds, parent=region_layer, above=insert_pos
         )
 
-    def apply_generated_result(
-        self, job_id: str, index: int, behavior: ApplyBehavior | None = None
-    ):
+    def apply_generated_result(self, job_id: str, index: int):
         job = self.jobs.find(job_id)
         assert job is not None, "Cannot apply result, invalid job id"
 
@@ -910,7 +945,7 @@ class DocumentModel(QObject, ObservableProperties):
             self.apply_result(
                 job.results[index],
                 job.params,
-                behavior or settings.apply_behavior,
+                settings.apply_behavior,
                 settings.apply_region_behavior,
                 "[Generated] ",
             )
@@ -961,48 +996,25 @@ class DocumentModel(QObject, ObservableProperties):
         )
 
     def set_workspace(self, workspace: Workspace):
-        if workspace is not Workspace.generation:
+        if self.workspace is Workspace.live:
             self.live.is_active = False
         self._workspace = workspace
         self.workspace_changed.emit(workspace)
         self.modified.emit(self, "workspace")
 
     def set_style(self, style: Style):
-        if resolve_arch(style, self._connection.client_if_connected).is_edit:
-            self.edit_style = style
-            self.edit_mode = True
-            return
         if style is not self._style:
-            QObject.disconnect(self._style_connection)
+            if self._style_connection:
+                QObject.disconnect(self._style_connection)
             self._style = style
             self._style_connection = style.changed.connect(self._handle_style_changed)
             self.style_changed.emit(style)
             self.modified.emit(self, "style")
-            self._update_active_style()
-
-    def set_edit_style(self, style: Style):
-        client = self._connection.client_if_connected
-        arch = resolve_arch(style, client)
-        if not arch.supports_edit and (client or style.architecture is not Arch.auto):
-            return
-        if style is not self._edit_style:
-            QObject.disconnect(self._edit_style_connection)
-            self._edit_style = style
-            self._edit_style_connection = style.changed.connect(self._handle_edit_style_changed)
-            self.edit_style_changed.emit(style)
-            self.modified.emit(self, "edit_style")
-            self._update_active_style()
+            self.edit_mode = self.is_editing
 
     def _handle_style_changed(self):
         self.style_changed.emit(self.style)
-        self._update_active_style()
-
-    def _handle_edit_style_changed(self):
-        self.edit_style_changed.emit(self.edit_style)
-        self._update_active_style()
-
-    def _update_active_style(self):
-        self.active_style_changed.emit(self.active_style)
+        self.edit_mode = self.is_editing
 
     def generate_seed(self):
         self.seed = workflow.generate_seed()
@@ -1016,6 +1028,27 @@ class DocumentModel(QObject, ObservableProperties):
                 return workflow.detect_inpaint_mode(self.document.extent, bounds)
             return InpaintMode.fill
         return self.inpaint.mode
+
+    def _add_reference_layers(self, cond: ConditioningInput):
+        def add_refs(control: list[ControlInput], layer_names: dict[str, int]):
+            layers_sorted = sorted(layer_names.items(), key=lambda x: x[1])
+            for layer_name, __ in layers_sorted:
+                uid = next((l.id for l in self._doc.layers.images if l.name == layer_name), None)
+                if uid is None:
+                    raise PluginError(_("Layer not found") + f' "{layer_name}"')
+                ctrl = ControlLayer(self, ControlMode.reference, uid, 0)
+                control.append(ctrl.to_api())
+
+        cond.edit_reference = self.is_editing
+        layers = extract_layers(cond, arch=self.arch)
+        add_refs(cond.control, layers)
+
+        for region in cond.regions:
+            region_layers = extract_layers(cond, region, self.arch)
+            add_refs(region.control, region_layers)
+            layers.update(region_layers)
+
+        return cond, layers
 
     def _performance_settings(self, client: Client):
         result = client.performance_settings
@@ -1032,30 +1065,19 @@ class DocumentModel(QObject, ObservableProperties):
                 self._layer = None
 
     @property
-    def is_edit_prompt(self):
-        """Whether the edit-mode prompt is active instead of the generate-mode prompt."""
-        is_edit_workspace = self.workspace is Workspace.generation
-        return is_edit_workspace and self.edit_mode
+    def active_regions(self):
+        is_edit = self.workspace in (Workspace.generation, Workspace.live) and self.edit_mode
+        return self.edit_regions if is_edit else self.regions
 
     @property
     def active_style(self):
-        style_arch = resolve_arch(self.style, self._connection.client_if_connected)
-        if self.edit_mode and not style_arch.supports_edit:
+        if (
+            self.workspace in (Workspace.generation, Workspace.live)
+            and self.edit_mode
+            and self.edit_style
+        ):
             return self.edit_style
         return self.style
-
-    @active_style.setter
-    def active_style(self, style: Style):
-        arch = resolve_arch(style, self._connection.client_if_connected)
-        if arch.is_edit:
-            self.edit_style = style
-            self.edit_mode = True
-        elif self.edit_mode and arch.supports_edit:
-            self.edit_style = style
-        else:
-            self.style = style
-            self.edit_mode = False
-        self._update_active_style()
 
     def _track_style_usage(self, style: Style):
         if count := settings.recent_styles_count:
@@ -1108,16 +1130,24 @@ class DocumentModel(QObject, ObservableProperties):
         return Path(self._doc.filename).stem
 
     @property
+    def edit_style(self) -> Style | None:
+        style_arch = resolve_arch(self.style, self._connection.client_if_connected)
+        if style_arch.supports_edit:
+            return self.style
+        if style_id := self.style.linked_edit_style:
+            if style := Styles.list().find(style_id):
+                if is_style_supported(style, self._connection.client_if_connected):
+                    return style
+        return None
+
+    @property
     def can_edit(self):
-        client = self._connection.client_if_connected
-        return resolve_arch(self.style, client).supports_edit or (
-            resolve_arch(self.edit_style, client).supports_edit
-            and is_style_supported(self.edit_style, client)
-        )
+        return self.edit_style is not None
 
     @property
     def can_toggle_edit(self):
-        return self.edit_mode or self.can_edit
+        style_arch = resolve_arch(self.style, self._connection.client_if_connected)
+        return not style_arch.is_edit and self.can_edit
 
     @property
     def is_editing(self):
@@ -1126,33 +1156,38 @@ class DocumentModel(QObject, ObservableProperties):
 
 class CustomInpaint(QObject, ObservableProperties):
     mode = Property(InpaintMode.automatic, persist=True)
-    use_inpaint = Property[bool | None](None, persist=True)
+    fill = Property(FillMode.neutral, persist=True)
+    use_inpaint = Property(True, persist=True)
+    use_prompt_focus = Property(False, persist=True)
     context = Property(InpaintContext.automatic, persist=True)
     context_layer_id = Property(QUuid(), persist=True)
 
     mode_changed = pyqtSignal(InpaintMode)
-    use_inpaint_changed = pyqtSignal(object)
+    fill_changed = pyqtSignal(FillMode)
+    use_inpaint_changed = pyqtSignal(bool)
+    use_prompt_focus_changed = pyqtSignal(bool)
     context_changed = pyqtSignal(InpaintContext)
     context_layer_id_changed = pyqtSignal(QUuid)
     modified = pyqtSignal(QObject, str)
 
-    def apply_overrides(self, params: InpaintParams):
-        params = copy(params)
-        if self.use_inpaint is not None:
-            params.use_inpaint_model = self.use_inpaint
+    def get_params(self, mask: Mask, is_editing: bool):
+        fill = FillMode.none if is_editing else self.fill
+        params = InpaintParams(self.mode, mask.bounds, fill)
+        params.use_inpaint_model = self.use_inpaint
+        params.use_condition_mask = self.use_prompt_focus
         return params
 
-    def get_context(self, model: DocumentModel, mask_bounds: Bounds | None):
-        if mask_bounds is None:
+    def get_context(self, model: DocumentModel, mask: Mask | None):
+        if mask is None or self.mode is not InpaintMode.custom:
             return None
         if self.context is InpaintContext.mask_bounds:
-            return mask_bounds
+            return mask.bounds
         if self.context is InpaintContext.entire_image:
             return Bounds(0, 0, *model.document.extent)
         if self.context is InpaintContext.layer_bounds:
             if layer := model.layers.find(self.context_layer_id):
                 layer_bounds = layer.compute_bounds()
-                return Bounds.expand(layer_bounds, include=mask_bounds)
+                return Bounds.expand(layer_bounds, include=mask.bounds)
         return None
 
 
@@ -1294,21 +1329,14 @@ class LiveScheduler:
 
 class LiveWorkspace(QObject, ObservableProperties):
     is_active = Property(False, setter="toggle")
-    zoom = Property(1.0, persist=True)
-    pan_x = Property(0.0, persist=True)
-    pan_y = Property(0.0, persist=True)
-    rotation = Property(0.0, persist=True)
-    mirrored = Property(False, persist=True)
-    track = Property(False, persist=True)
+    is_recording = Property(False, setter="toggle_record")
+    strength = Property(0.3, persist=True)
     has_result = Property(False)
 
     is_active_changed = pyqtSignal(bool)
-    zoom_changed = pyqtSignal(float)
-    pan_x_changed = pyqtSignal(float)
-    pan_y_changed = pyqtSignal(float)
-    rotation_changed = pyqtSignal(float)
-    mirrored_changed = pyqtSignal(bool)
-    track_changed = pyqtSignal(bool)
+    is_recording_changed = pyqtSignal(bool)
+    strength_changed = pyqtSignal(float)
+    seed_changed = pyqtSignal("qlonglong")  # C int would truncate seeds above 2**31
     has_result_changed = pyqtSignal(bool)
     result_available = pyqtSignal(Image)
     modified = pyqtSignal(QObject, str)
@@ -1320,6 +1348,10 @@ class LiveWorkspace(QObject, ObservableProperties):
         self._result: Image | None = None
         self._result_composition: Image | None = None
         self._result_params: JobParams | None = None
+        self._keyframes_folder: Path | None = None
+        self._keyframe_start = 0
+        self._keyframe_index = 0
+        self._keyframes: list[Path] = []
         model.jobs.job_finished.connect(self.handle_job_finished)
 
     @property
@@ -1332,6 +1364,21 @@ class LiveWorkspace(QObject, ObservableProperties):
             self.is_active_changed.emit(active)
             if active:
                 eventloop.run(_report_errors(self.model, self._continue_generating()))
+            else:
+                self.is_recording = False
+
+    def toggle_record(self, active: bool):
+        if self.is_recording != active:
+            if active and not self._start_recording():
+                self.model.report_error(
+                    _("Cannot save recorded frames, document must be saved first!")
+                )
+                return
+            self._is_recording = active
+            self.is_active = active
+            self.is_recording_changed.emit(active)
+            if not active:
+                self._import_animation()
 
     def handle_job_finished(self, job: Job):
         if job.kind is JobKind.live_preview:
@@ -1361,7 +1408,7 @@ class LiveWorkspace(QObject, ObservableProperties):
             if region := next((r for r in params.regions if r.layer_id == active), None):
                 params.regions = [region]
 
-        behavior = ApplyBehavior.replace
+        behavior = settings.apply_behavior_live
         region_behavior = settings.apply_region_behavior_live
         if layer_only:
             behavior = ApplyBehavior.layer
@@ -1380,14 +1427,56 @@ class LiveWorkspace(QObject, ObservableProperties):
         return self._result_composition
 
     def set_result(self, value: Image, params: JobParams):
-        bounds = Bounds(0, 0, *self.model.document.extent)
-        canvas = self.model._get_current_image(bounds, exclude_internal=False)
-        canvas.draw_image(value, params.bounds.offset)
+        canvas = self.model._get_current_image(params.bounds, exclude_internal=False)
+        painter = QPainter(canvas._qimage)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+        painter.setBrush(QBrush(QColor(0, 0, 96, 192), Qt.BrushStyle.DiagCrossPattern))
+        painter.drawRect(0, 0, canvas.width, canvas.height)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        painter.drawImage(0, 0, value._qimage)
+        painter.end()
         self._result = value
         self._result_composition = canvas
         self._result_params = params
         self.result_available.emit(canvas)
         self.has_result = True
+
+        if self.is_recording:
+            self._save_frame(value, params.bounds)
+
+    def _start_recording(self):
+        doc_filename = self.model.document.filename
+        if doc_filename:
+            path = Path(doc_filename)
+            folder = path.parent / f"{path.with_suffix('.live-frames')}"
+            folder.mkdir(exist_ok=True)
+            self._keyframes_folder = folder
+            while (self._keyframes_folder / f"frame-{self._keyframe_index}.webp").exists():
+                self._keyframe_index += 1
+            self._keyframe_start = self._keyframe_index
+        else:
+            self._keyframes_folder = None
+        return self._keyframes_folder
+
+    def _save_frame(self, image: Image, bounds: Bounds):
+        assert self._keyframes_folder is not None
+        filename = self._keyframes_folder / f"frame-{self._keyframe_index}.webp"
+        self._keyframe_index += 1
+
+        extent = self.model.document.extent
+        if bounds is not None and bounds.extent != extent:
+            image = Image.crop(image, bounds)
+        image.save(filename)
+        self._keyframes.append(filename)
+
+    def _import_animation(self):
+        if len(self._keyframes) == 0:
+            return  # button toggled without recording a frame in between
+        self.model.document.import_animation(self._keyframes, self._keyframe_start)
+        start, end = self._keyframe_start, self._keyframe_start + len(self._keyframes)
+        prompt = self.model.regions.active_or_root.positive
+        self.model.layers.active.name = f"[Rec] {start}-{end}: {prompt}"
+        self._keyframes = []
 
 
 class SamplingQuality(Enum):
@@ -1436,20 +1525,18 @@ class AnimationWorkspace(QObject, ObservableProperties):
             kind = WorkflowKind.refine
         bounds = Bounds(0, 0, *m.document.extent)
         is_live = self.sampling_quality is SamplingQuality.fast
-        conditioning, _, ref_layers = process_regions(
-            m.regions, bounds, self._model.layers.root, time=time
-        )
+        conditioning, _ = process_regions(m.regions, bounds, self._model.layers.root, time=time)
         conditioning.language = m.prompt_translation_language
-        conditioning.edit_reference = m.is_editing
+        conditioning, ref_layers = m._add_reference_layers(conditioning)
         conditioning, loras, _prompt_meta = workflow.prepare_prompts(
-            conditioning, m.active_style, seed, m.arch, None, ref_layers, m.loras, is_live=is_live
+            conditioning, m.style, seed, m.arch, None, ref_layers, is_live=is_live
         )
 
         return workflow.prepare(
             kind,
             canvas,
             conditioning,
-            style=m.active_style,
+            style=m.style,
             seed=seed,
             loras=loras,
             perf=m._performance_settings(m._connection.client),
@@ -1593,36 +1680,29 @@ def get_selection_modifiers(
     )
 
 
-class MaskProcessing(NamedTuple):
-    feather: int = 0
-    grow: int = 0
-    blend: int = 0
-
-    def apply_to(self, dst: InpaintParams):
-        dst = copy(dst)
-        dst.feather = self.feather
-        dst.grow = self.grow
-        dst.blend = self.blend
-        return dst
-
-
-def calc_selection_pre_process(bounds: Bounds | None, mods: SelectionModifiers):
+def calc_selection_pre_process(
+    inpaint: InpaintParams, bounds: Bounds | None, mods: SelectionModifiers
+):
     """
     Computes the parameters grow, feather and blend for mask processing in the workflow:
     * denoise_mask = selection -> dilate(size=grow) -> blur(size=feather)
     * composite_mask = denoise_mask -> erode(size=blend/2) -> blur(size=blend)
     Both masks should always be fully opaque inside the original selection mask.
     """
+    inpaint = copy(inpaint)
     if bounds is None or settings.selection_feather == 0:
-        return MaskProcessing(0, 0, 0)
+        inpaint.feather = 0
+        inpaint.grow = 0
+        inpaint.blend = 0
+        return inpaint
 
     size_factor = bounds.extent.diagonal
-    feather = int(mods.feather_rel * size_factor)
+    inpaint.feather = int(mods.feather_rel * size_factor)
     if not mods.invert:
-        feather = max(feather, mods.feather_min_px)
-    grow = settings.selection_grow_offset + feather // 2
-    blend = min(settings.selection_blend, grow + feather // 2)
-    return MaskProcessing(feather, grow, blend)
+        inpaint.feather = max(inpaint.feather, mods.feather_min_px)
+    inpaint.grow = settings.selection_grow_offset + inpaint.feather // 2
+    inpaint.blend = min(settings.selection_blend, inpaint.grow + inpaint.feather // 2)
+    return inpaint
 
 
 async def _report_errors(parent: DocumentModel, coro):
@@ -1664,20 +1744,38 @@ def _save_job_result(model: DocumentModel, job: Job | None, index: int):
     result_image = job.results[index]
     base_image.draw_image(result_image, job.params.bounds.offset)
 
-    if settings.save_image_metadata and ext == ".png":
+    if settings.save_image_metadata:
         metadata_text = create_img_metadata(job.params)
-        base_image.save_png_with_metadata(
-            filepath=path, metadata_text=metadata_text, format=settings.save_image_format
-        )
+
+        if ext == ".png":
+            base_image.save_png_with_metadata(
+                filepath=path, metadata_text=metadata_text, format=ImageFileFormat.png
+            )
+        else:
+            quality = None
+            if settings.save_image_format is ImageFileFormat.webp:
+                quality = settings.save_image_quality_webp
+            elif settings.save_image_format is ImageFileFormat.jpeg:
+                quality = settings.save_image_quality_jpeg
+            elif settings.save_image_format is ImageFileFormat.avif:
+                quality = settings.save_image_quality_avif
+
+            base_image.save(path, settings.save_image_format, quality)
+            xmp = create_prompt_xmp(metadata_text)
+            if settings.server_mode is ServerMode.cloud:
+                xmp += create_ai_generated_xmp(job.params.workflow_kind)
+            base_image.write_xmp_metadata(path, xmp)
     else:
         quality = None
         if settings.save_image_format is ImageFileFormat.webp:
             quality = settings.save_image_quality_webp
         elif settings.save_image_format is ImageFileFormat.jpeg:
             quality = settings.save_image_quality_jpeg
+        elif settings.save_image_format is ImageFileFormat.avif:
+            quality = settings.save_image_quality_avif
 
         base_image.save(path, settings.save_image_format, quality)
 
-    if settings.server_mode is ServerMode.cloud:
+    if settings.server_mode is ServerMode.cloud and not settings.save_image_metadata:
         xmp = create_ai_generated_xmp(job.params.workflow_kind)
         base_image.write_xmp_metadata(path, xmp)

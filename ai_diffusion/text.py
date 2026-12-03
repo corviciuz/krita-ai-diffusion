@@ -5,7 +5,8 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
-from .backend.api import LoraInput, WorkflowKind
+from .backend.api import ConditioningInput, LoraInput, RegionInput, WorkflowKind
+from .backend.resources import Arch
 from .files import FileCollection, FileSource
 from .localization import translate as _
 from .model.jobs import JobParams
@@ -108,33 +109,36 @@ def extract_loras(prompt: str, lora_files: FileCollection):
     return prompt.strip(), loras
 
 
-def _parse_layer_reference(value: str):
-    name, separator, weight = value.rpartition(":")
-    if separator:
-        try:
-            strength = float(weight)
-            if strength >= 0 and strength < float("inf"):
-                return name, strength
-        except ValueError:
-            pass
-    return value, 1.0
+def _extract_layers(prompt: str, start_index=1):
+    layer_index = start_index
+    layer_names: dict[str, int] = {}
 
-
-def extract_layers(prompt: str):
-    layers: dict[str, float] = {}
     for match in pattern_layer.finditer(prompt):
-        name, strength = _parse_layer_reference(match[1])
-        layers.setdefault(name, strength)
-    return layers
+        name = match[1]
+        idx = layer_names.get(name)
+        if idx is None:
+            idx = layer_index
+            layer_index += 1
+        layer_names[name] = idx
+    return layer_names
+
+
+def extract_layers(
+    cond: ConditioningInput, region: RegionInput | None = None, arch: Arch | None = None
+):
+    base = 0 if arch is Arch.flux3 else 1
+    start_index = base + 1 if cond.edit_reference else base
+    start_index += sum(1 if c.mode.is_ip_adapter else 0 for c in cond.control)
+    if region is None:
+        return _extract_layers(cond.positive, start_index)
+    else:
+        start_index += sum(1 if c.mode.is_ip_adapter else 0 for c in region.control)
+        return _extract_layers(region.positive, start_index)
 
 
 def replace_layers(prompt: str, layer_mapping: dict[str, int], replacement="Picture {}"):
     def replace(match: re.Match[str]):
-        name, _strength = _parse_layer_reference(match[1])
-        if name not in layer_mapping:
-            raise PluginError(_("Layer not found") + f' "{name}"')
-        index = layer_mapping[name]
-        return replacement.format(index) if index > 0 else ""
+        return replacement.format(layer_mapping[match[1]])
 
     return pattern_layer.sub(replace, prompt).strip()
 
@@ -331,6 +335,7 @@ def create_img_metadata(params: JobParams):
     prompt = meta.get("prompt_final", meta.get("prompt", ""))
     neg_prompt = meta.get("negative_prompt_final", meta.get("negative_prompt", ""))
     sampler = meta.get("sampler", "")
+    scheduler = meta.get("scheduler", "")
     steps = meta.get("steps", 0)
     cfg_scale = meta.get("guidance", 0.0)
     model = meta.get("checkpoint", "Unknown")
@@ -360,10 +365,21 @@ def create_img_metadata(params: JobParams):
     lines.extend((
         full_prompt,
         f"Negative prompt: {neg_prompt}",
-        f"Steps: {steps}, Sampler: {sampler}, CFG scale: {cfg_scale}, Seed: {seed}, Size: {width}x{height}, Model hash: unknown, Model: {model}",
+        f"Steps: {steps}, Sampler: {sampler}, Scheduler: {scheduler}, CFG scale: {cfg_scale}, Seed: {seed}, Size: {width}x{height}, Model hash: unknown, Model: {model}",
     ))
 
     if strength is not None and not is_one(strength):
         lines[-1] += f", Denoising strength: {strength}"
 
     return "\n".join(lines)
+
+
+def create_prompt_xmp(metadata_text: str):
+    escaped = metadata_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return f'''<?xpacket begin="\\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:krita="https://krita.org/ns/ai-diffusion/" krita:parameters="{escaped}"/>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>'''

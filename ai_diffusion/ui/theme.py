@@ -3,8 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QSize, Qt
-from PyQt6.QtGui import QColor, QFontMetrics, QGuiApplication, QIcon, QPalette, QPixmap
-from PyQt6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtGui import QFontMetrics, QGuiApplication, QIcon, QPalette, QPixmap
+from PyQt6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from ..backend.client import Client
 from ..files import FileFormat
@@ -26,9 +26,6 @@ grey = "#888888" if is_dark else "#666666"
 highlight = "#80d0f0" if is_dark else "#335577"
 strong_highlight = "#70d0ff" if is_dark else "#2040ff"
 progress_alt = "#a16207" if is_dark else "#ca8a04"
-mode_generate = "#c0c850"
-mode_edit = "#b18bd4"
-mode_inpaint = "#e6a052"
 active = _palette.color(QPalette.ColorRole.Highlight).name()
 line = _palette.color(QPalette.ColorRole.Window).darker(120).name()
 line_base = _palette.color(QPalette.ColorRole.Base).darker(120).name()
@@ -43,22 +40,24 @@ prompt_max_line_count = 40
 copy_to_clipboard_string = _("Copy to clipboard")  # keeping translations for future use
 
 icon_path = Path(__file__).parent.parent / "icons"
-
-
-def relative_color(c: QColor, percent: int):
-    """Returns a darker color for dark themes, lighter color for light themes."""
-    return c.darker(percent) if is_dark else c.lighter(percent)
+_icon_cache: dict[tuple[str, bool], QIcon] = {}
 
 
 def icon(name: str, dark: bool | None = None):
-    theme = "dark" if (is_dark if dark is None else dark) else "light"
+    dark_mode = is_dark if dark is None else dark
+    key = (name, dark_mode)
+    if cached := _icon_cache.get(key):
+        return cached
+    theme = "dark" if dark_mode else "light"
     path = icon_path / f"{name}-{theme}.svg"
     if not path.exists():
         path = path.with_suffix(".png")
     if not path.exists():
         log.error(f"Icon {name} not found for theme {theme}")
         return QIcon()
-    return QIcon(str(path))
+    result = QIcon(str(path))
+    _icon_cache[key] = result
+    return result
 
 
 def checkpoint_icon(arch: Arch, format: FileFormat | None = None, client: Client | None = None):
@@ -100,6 +99,8 @@ def checkpoint_icon(arch: Arch, format: FileFormat | None = None, client: Client
         return icon("sd-version-krea2")
     elif arch is Arch.moss:
         return icon("sd-version-moss")
+    elif arch is Arch.fibo2:
+        return icon("sd-version-fibo2")
     else:
         log.warning(f"Unresolved SD version {arch}, cannot fetch icon")
         return icon("warning")
@@ -117,13 +118,6 @@ def add_header(layout: QVBoxLayout, setting: Setting):
     layout.addSpacing(6)
     layout.addWidget(title_label)
     layout.addWidget(desc_label)
-
-
-def horizontal_line(parent: QWidget | None):
-    hline = QFrame(parent)
-    hline.setFrameShape(QFrame.Shape.HLine)
-    hline.setFrameShadow(QFrame.Shadow.Sunken)
-    return hline
 
 
 def set_text_clipped(label: QLabel, text: str, padding=4):

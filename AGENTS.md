@@ -19,7 +19,7 @@ libraries except for Qt and the websockets library.
   - `resources.py` - central location that enumerates supported AI models and extensions
 - `ai_diffusion/ui/` - Qt widgets that make up the UI
   - `generation.py` - workspace for launching asynchronous image jobs and viewing their results in a history list
-  - `live.py` - UI for automatically generating output after every change and viewing it in a separate live preview area
+  - `live.py` - workspace for automatically generating preview output after every change
   - `upscale.py` - workspace for diffusion-based super-resolution tasks
   - `custom_workflow.py` - workspace for importing and running custom user ComfyUI workflows
   - `animation.py` - for batch-processing image frames
@@ -62,36 +62,11 @@ Run tests with these priorities:
 
 ### UI Tests
 
-UI testing is incomplete. The following command can be used as a quick check
+There are no dedicated tests for UI. The following command can be used as a quick check
 that the UI code runs without errors:
 
 ```
 python scripts/design.py --exit
-```
-
-The design preview can also be scripted to test and iterate on UI (see `scripts/uitest.py`):
-
-```
-# wait for server connection, then render the ImageDiffusionWidget to a file and exit
-python scripts/design.py --wait connected --screenshot shot.png --exit
-
-# run a custom script that drives the UI (clicks, typing, waits, screenshots)
-python scripts/design.py --script my_test.py --exit
-```
-
-A script is a Python file defining `run(auto)` (may be async), where `auto` provides
-`wait_connected()/wait_for()/wait_visible()`, `click()/type_text()/set_text()`
-(widgets are found by objectName, class name or button text), and `screenshot()`.
-Example:
-
-```python
-async def run(auto):
-    await auto.wait_connected()
-    auto.click("Open document")
-    auto.click("Add layer")
-    await auto.wait_visible("TextPromptWidget")
-    auto.type_text("TextPromptWidget", "a cute robot")
-    auto.screenshot("shot.png")
 ```
 
 ### Creating a worktree
@@ -116,8 +91,3 @@ async def run(auto):
 - Don't mock parts of the project, don't monkeypatch. Allowed mocks: Krita, Network in some situations
 - Test existing functionality and expectations, don't add regression tests for changes.
 - Add regression tests only for bugs, and only if an existing test can't be used or easily extended.
-
-### Translations
-
-Translation files in `ai_diffusion/language` are updated at release time after running the
-`package.py` or `translation.py` scripts. Don't update them manually during implementation.

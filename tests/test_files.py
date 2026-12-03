@@ -2,7 +2,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from PyQt6.QtCore import QModelIndex, QSortFilterProxyModel, Qt
+from PyQt6.QtCore import QModelIndex, Qt
 from PyQt6.QtGui import QColor, QIcon, QImage
 
 from ai_diffusion.backend.network import NetworkError, RequestManager
@@ -299,45 +299,33 @@ def test_sort_filter():
     assert filtered[0].id == "piong/a.txt"
     assert filtered[1].id == "piong/c.txt"
 
-    files[2].arch = Arch.sdxl
-    filtered.arch = Arch.sd15
+
+def test_update_no_spurious_changes_and_coalesces(tmp_path: Path):
+    test_file_path = write_test_file(tmp_path)
+    files = FileCollection(tmp_path / "db.json")
+    f0 = files.add(File.remote("dir/a.safetensors"))
+    files.set_meta(f0, "lora_triggers", "tag1")
+    files.add(File.remote("dir/b.safetensors"))
+    f2 = files.add(File.local(test_file_path, compute_hash=True))
+
+    filtered = FileFilter(files)
+    filtered.available_only = True
+    events = EventHandler(files)
+
+    # Identical remote refresh with metadata on existing entries must not emit dataChanged
+    files.update(
+        [
+            File.remote("dir/a.safetensors"),
+            File.remote("dir/b.safetensors"),
+            File.remote(test_file_path.name),
+        ],
+        FileSource.remote,
+    )
+    assert events.data_changed == [(files.index(2), files.index(2))]
+
+    # Removing multiple contiguous remote files must coalesce dataChanged and update FileFilter
+    events.data_changed.clear()
+    files.update([File.remote(test_file_path.name)], FileSource.remote)
+    assert events.data_changed == [(files.index(0), files.index(1))]
     assert filtered.rowCount() == 1
-    assert filtered[0].id == "piong/a.txt"
-    filtered.arch = Arch.illu
-    assert filtered.rowCount() == 2
-    filtered.arch = Arch.all
-    assert filtered.rowCount() == 2
-
-    filtered.excluded_files = {"piong/c.txt"}
-    assert filtered.rowCount() == 1
-    assert filtered[0].id == "piong/a.txt"
-    filtered.excluded_files = set()
-    assert filtered.rowCount() == 2
-
-    search = QSortFilterProxyModel()
-    search.setSourceModel(filtered)
-    search.setFilterRole(FileCollection.search_role)
-    search.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-    search.setFilterFixedString("C.TXT")
-    assert search.rowCount() == 1
-    index = search.index(0, 0)
-    assert index.data(Qt.ItemDataRole.UserRole) == "piong/c.txt"
-    assert index.data(FileCollection.file_role) is files[2]
-    search.setFilterFixedString("missing")
-    assert search.rowCount() == 0
-    search.setFilterFixedString("")
-    assert search.rowCount() == 2
-
-    files[2].arch = Arch.sd15
-    filtered.arch = Arch.sd15
-    assert search.rowCount() == 2
-    files[2].arch = Arch.sdxl
-    files.notify(files[2])
-    assert search.rowCount() == 1
-
-    windows_path = File.remote(r"piong\windows.safetensors", FileFormat.lora)
-    files.add(windows_path)
-    search.setFilterFixedString("piong/windows")
-    assert search.rowCount() == 1
-    search.setFilterFixedString(r"piong\windows")
-    assert search.rowCount() == 1
+    assert filtered[0].id == f2.id

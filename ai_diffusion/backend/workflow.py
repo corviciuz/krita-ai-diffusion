@@ -58,18 +58,18 @@ def detect_inpaint_mode(extent: Extent, area: Bounds):
 
 
 def generate_seed():
-    # Currently only using 32 bit because Qt widgets don't support int64
-    return random.randint(0, 2**32 - 1)
+    return random.randint(0, 2**63 - 1)
 
 
 def sampling_from_style(style: Style, strength: float, is_live: bool):
     sampler_name = style.live_sampler if is_live else style.sampler
+    scheduler_override = style.live_scheduler if is_live else style.scheduler
     cfg = style.live_cfg_scale if is_live else style.cfg_scale
     min_steps, max_steps = style.get_steps(is_live=is_live)
     preset = SamplerPresets.instance()[sampler_name]
     result = SamplingInput(
         sampler=preset.sampler,
-        scheduler=preset.scheduler,
+        scheduler=scheduler_override or preset.scheduler,
         cfg_scale=cfg or preset.cfg,
         total_steps=max_steps,
     )
@@ -78,7 +78,7 @@ def sampling_from_style(style: Style, strength: float, is_live: bool):
     return result
 
 
-def apply_strength(strength: float, steps: int, min_steps: int = 0):
+def apply_strength(strength: float, steps: int, min_steps: int = 0) -> tuple[int, int]:
     start_at_step = round(steps * (1 - strength))
 
     if min_steps and steps - start_at_step < min_steps:
@@ -134,6 +134,13 @@ def load_checkpoint_with_lora(w: ComfyWorkflow, checkpoint: CheckpointInput, mod
 
     if clip is None or arch is Arch.sd3:
         te = models.for_arch(arch).text_encoder
+        custom_te = (
+            checkpoint.text_encoder
+            if arch.has_llm_text_encoder
+            and checkpoint.text_encoder
+            and checkpoint.text_encoder != StyleSettings.text_encoder.default
+            else None
+        )
         match arch:
             case Arch.sd15:
                 clip = w.load_clip(te["clip_l"], "stable_diffusion")
@@ -147,28 +154,40 @@ def load_checkpoint_with_lora(w: ComfyWorkflow, checkpoint: CheckpointInput, mod
             case Arch.flux | Arch.flux_k:
                 clip = w.load_dual_clip(te["clip_l"], te["t5"], type="flux")
             case Arch.flux2_4b:
-                clip = w.load_clip(te["qwen_3_4b"], type="flux2")
+                clip = w.load_clip(custom_te or te["qwen_3_4b"], type="flux2")
             case Arch.flux2_9b:
-                clip = w.load_clip(te["qwen_3_8b"], type="flux2")
+                clip = w.load_clip(custom_te or te["qwen_3_8b"], type="flux2")
             case Arch.chroma:
-                clip = w.load_clip(te["t5"], type="chroma")
+                clip = w.load_clip(custom_te or te["t5"], type="chroma")
                 clip = w.t5_tokenizer_options(clip, min_padding=1, min_length=0)
             case Arch.qwen | Arch.qwen_e | Arch.qwen_e_p:
-                clip = w.load_clip(te["qwen"], type="qwen_image")
+                clip = w.load_clip(custom_te or te["qwen"], type="qwen_image")
             case Arch.anima:
-                clip = w.load_clip(te["qwen_3_06b"], type="omnigen2")
+                clip = w.load_clip(custom_te or te["qwen_3_06b"], type="omnigen2")
             case Arch.zimage:
-                clip = w.load_clip(te["qwen_3_4b"], type="lumina2")
+                clip = w.load_clip(custom_te or te["qwen_3_4b"], type="lumina2")
             case Arch.ernie:
-                clip = w.load_clip(te["ministral"], type="flux2")
+                clip = w.load_clip(custom_te or te["ministral"], type="flux2")
             case Arch.krea2:
-                clip = w.load_clip(te["qwen_3vl_4b"], type="krea2")
+                clip = w.load_clip(custom_te or te["qwen_3vl_4b"], type="krea2")
             case Arch.qwen2:
-                clip = w.load_clip(te["qwen_3vl_8b"], type="qwen_image")
+                clip = w.load_clip(custom_te or te["qwen_3vl_8b"], type="qwen_image")
             case Arch.moss:
-                clip = w.load_clip(te["qwen_35_9b"], type="moss_image")
+                clip = w.load_clip(custom_te or te["qwen_35_9b"], type="moss_image")
+            case Arch.fibo2:
+                clip = w.load_clip(custom_te or te["qwen_3vl_4b"], type="fibo2")
+            case Arch.flux3:
+                clip = w.load_clip(custom_te or te["qwen_3vl_4b"], type="flux3")
             case _:
                 raise RuntimeError(f"No text encoder for model architecture {arch.name}")
+
+    clip = w.clip_attention_multiply(
+        clip,
+        checkpoint.clip_attention_q,
+        checkpoint.clip_attention_k,
+        checkpoint.clip_attention_v,
+        checkpoint.clip_attention_out,
+    )
 
     if arch.supports_clip_skip and checkpoint.clip_skip != StyleSettings.clip_skip.default:
         clip = w.clip_set_last_layer(clip, (checkpoint.clip_skip * -1))
@@ -182,8 +201,12 @@ def load_checkpoint_with_lora(w: ComfyWorkflow, checkpoint: CheckpointInput, mod
     if checkpoint.dynamic_caching and support_fbc:
         model = w.easy_cache(model, arch)
 
-    for lora in checkpoint.loras:
-        model, clip = w.load_lora(model, clip, lora.name, lora.strength, lora.strength)
+    if arch is Arch.moss:
+        for lora in checkpoint.loras:
+            model = w.load_lora_model(model, lora.name, lora.strength)
+    else:
+        for lora in checkpoint.loras:
+            model, clip = w.load_lora(model, clip, lora.name, lora.strength, lora.strength)
 
     if arch is Arch.sd3:
         model = w.model_sampling_sd3(model)
@@ -202,6 +225,12 @@ def load_checkpoint_with_lora(w: ComfyWorkflow, checkpoint: CheckpointInput, mod
 
     if arch.supports_attention_guidance and checkpoint.self_attention_guidance:
         model = w.apply_self_attention_guidance(model)
+
+    if checkpoint.attention_backend and checkpoint.attention_backend.lower() != "no":
+        model = w.model_attention_backend(model, checkpoint.attention_backend)
+
+    if arch is Arch.moss:
+        model = w.skip_layer_guidance(model, single_layers="22")
 
     return model, Clip(clip, arch), vae
 
@@ -341,6 +370,7 @@ class TextPrompt:
         clip: Clip,
         style_prompt: str | None = None,
         images: list[Output] | None = None,
+        enhance: bool = False,
     ):
         if self._output is None or self._clip != clip:
             text = self.prepare(w, style_prompt)
@@ -351,6 +381,9 @@ class TextPrompt:
             elif clip.arch is Arch.qwen_e_p and images:
                 self._output = w.text_encode_qwen_image_edit_plus(clip.model, None, images, text)
             else:
+                if enhance and text and clip.arch.supports_prompt_enhance:
+                    query = f"Describe in detailed visual terms for image generation: {text}"
+                    text = w.text_generate(clip.model, query)
                 self._output = w.clip_text_encode(clip.model, text)
 
             if text == "" and clip.arch.is_sdxl_like:
@@ -489,6 +522,19 @@ def apply_reference_conditioning(
         )
 
     match arch:
+        case Arch.flux3:
+            images: list[Output] = []
+            if cond.edit_reference and input_image:
+                images.append(input_image)
+            if len(extra_images) > 10 - len(images):
+                log.warning(
+                    f"Model supports up to 10 reference images;"
+                    f" {len(extra_images) + len(images) - 10} ignored"
+                )
+            images += extra_images[: 10 - len(images)]
+            if images:
+                prompt = w.reference_multi_latent(prompt.positive, prompt.negative, vae, images)
+            input_latent = None
         case Arch.flux2_4b | Arch.flux2_9b | Arch.qwen_e_p:
             if cond.edit_reference and input_image:
                 input_latent = vae_encode(w, vae, input_image, tiled_vae)
@@ -518,9 +564,14 @@ def encode_prompt(
     regions: Output | None,
     image: Output | None = None,
     tiled_vae: bool = False,
+    prompt_enhance: bool = False,
+    width: int = 0,
+    height: int = 0,
 ):
     """Runs text and image encoder (VLM) to produce embeddings from prompt and reference images.
     Returns positive/negative conditioning, and sometimes the VAE-encoded `image` for reuse.
+    `width`/`height` are the diffusion extent the result is sampled at, used by models
+    which crop their single reference image to the output size (Fibo 2.0).
     """
     arch = clip.arch
     ref_images = [image] if cond.edit_reference and image is not None else []
@@ -532,8 +583,15 @@ def encode_prompt(
             negative = cond.negative.prepare(w) if cond.negative else ""
             prompt = w.text_encode_qwen2(clip.model, vae, ref_images, positive, negative)
             return prompt, None  # note: latent returned by this node is always noise/empty
+        elif arch is Arch.fibo2:
+            positive = cond.positive.prepare(w, cond.style_prompt)
+            negative = cond.negative.prepare(w) if cond.negative else ""
+            prompt = w.text_encode_fibo2(
+                clip.model, vae, ref_images, positive, negative, width, height
+            )
+            return prompt, None
         else:
-            positive = cond.positive.encode(w, clip, cond.style_prompt, ref_images)
+            positive = cond.positive.encode(w, clip, cond.style_prompt, ref_images, enhance=prompt_enhance)
             negative = cond.negative.encode(w, clip) if cond.negative else positive
             prompt = ConditioningOutput(positive, negative)
             return apply_reference_conditioning(w, prompt, image, cond, vae, arch, tiled_vae)
@@ -838,7 +896,10 @@ def scale_refine_and_decode(
     upscale = w.scale_image(upscale, extent.desired)
     params = _sampler_params(sampling, extent.desired, strength=0.4)
 
-    prompt, new_latent = encode_prompt(w, cond, clip, vae, regions, upscale, tiled_vae)
+    prompt, new_latent = encode_prompt(
+        w, cond, clip, vae, regions, upscale, tiled_vae,
+        width=extent.desired.width, height=extent.desired.height,
+    )
     new_latent = new_latent or vae_encode(w, vae, upscale, tiled_vae)
     model, prompt = apply_control(w, model, prompt, cond.all_control, extent.desired, vae, models)
     result = w.sampler_custom_advanced(model, prompt, new_latent, arch, **params)
@@ -856,6 +917,8 @@ class MiscParams(NamedTuple):
     batch_count: int
     color_match: float
     nsfw_filter: float
+    refine_model: str = ""
+    difference_mask: bool = False
 
 
 def generate(
@@ -873,7 +936,10 @@ def generate(
     model, regions = apply_attention_mask(w, model, cond, clip, extent.initial)
     model = apply_regional_ip_adapter(w, model, cond.regions, extent.initial, models)
     latent = w.empty_latent_image(extent.initial, models.arch, misc.batch_count)
-    prompt, _ = encode_prompt(w, cond, clip, vae, regions, None, checkpoint.tiled_vae)
+    prompt, _ = encode_prompt(
+        w, cond, clip, vae, regions, None, checkpoint.tiled_vae, checkpoint.prompt_enhance,
+        width=extent.initial.width, height=extent.initial.height,
+    )
     model, prompt = apply_control(w, model, prompt, cond.all_control, extent.initial, vae, models)
     sample_params = _sampler_params(sampling, extent.initial)
     out_latent = w.sampler_custom_advanced(model, prompt, latent, models.arch, **sample_params)
@@ -882,6 +948,9 @@ def generate(
     )
     out_image = w.nsfw_filter(out_image, sensitivity=misc.nsfw_filter)
     out_image = scale_to_target(extent, w, out_image, models)
+    if misc.refine_model:
+        upscale_model = w.load_upscale_model(misc.refine_model)
+        out_image = w.refine_image(upscale_model, out_image, extent.target)
     w.send_image(out_image)
     return w
 
@@ -951,7 +1020,7 @@ def detect_inpaint(
         case InpaintMode.fill | InpaintMode.expand, Arch.flux2_4b, True:
             result.fill = FillMode.green
             result.use_inpaint_model = True
-        case InpaintMode.fill | InpaintMode.expand, Arch.qwen2, True:
+        case InpaintMode.fill | InpaintMode.expand, Arch.qwen2 | Arch.fibo2, True:
             result.fill = FillMode.green
         case _, _, True:
             result.fill = FillMode.none
@@ -971,6 +1040,7 @@ def detect_inpaint(
     elif arch in (Arch.flux, Arch.zimage, Arch.anima):
         result.use_inpaint_model = strength > 0.99
     elif arch.is_edit:
+        result.mode = InpaintMode.custom
         result.fill = FillMode.none
     return result
 
@@ -1050,7 +1120,10 @@ def inpaint(
 
     model = apply_ip_adapter(w, model, cond_base.control, models)
     model = apply_regional_ip_adapter(w, model, cond_base.regions, extent.initial, models)
-    prompt, latent = encode_prompt(w, cond_base, clip, vae, regions, in_image, checkpoint.tiled_vae)
+    prompt, latent = encode_prompt(
+        w, cond_base, clip, vae, regions, in_image, checkpoint.tiled_vae,
+        width=extent.initial.width, height=extent.initial.height,
+    )
     model, prompt = apply_control(
         w, model, prompt, cond_base.all_control, extent.initial, vae, models
     )
@@ -1099,7 +1172,10 @@ def inpaint(
 
         model, regions = apply_attention_mask(w, model, cond_upscale, clip, shape)
         model = apply_regional_ip_adapter(w, model, cond_upscale.regions, shape, models)
-        prompt_up, _ = encode_prompt(w, cond_upscale, clip, vae, regions)
+        prompt_up, _ = encode_prompt(
+            w, cond_upscale, clip, vae, regions,
+            width=upscale_extent.desired.width, height=upscale_extent.desired.height,
+        )
 
         if params.use_inpaint_model and models.control.find(ControlMode.inpaint) is not None:
             hires_image = ImageOutput(images.hires_image)
@@ -1149,9 +1225,12 @@ def refine(
     model = apply_ip_adapter(w, model, cond.control, models)
     model, regions = apply_attention_mask(w, model, cond, clip, extent.initial)
     model = apply_regional_ip_adapter(w, model, cond.regions, extent.initial, models)
-    in_image = w.load_image(image, alpha=models.arch.supports_alpha)
-    in_image = scale_to_initial(extent, w, in_image, models)
-    prompt, latent = encode_prompt(w, cond, clip, vae, regions, in_image, checkpoint.tiled_vae)
+    orig_image = w.load_image(image, alpha=models.arch.supports_alpha)
+    in_image = scale_to_initial(extent, w, orig_image, models)
+    prompt, latent = encode_prompt(
+        w, cond, clip, vae, regions, in_image, checkpoint.tiled_vae,
+        width=extent.initial.width, height=extent.initial.height,
+    )
     latent = latent or vae_encode(w, vae, in_image, checkpoint.tiled_vae)
     latent_batch = w.batch_latent(latent, misc.batch_count)
     model, prompt = apply_control(w, model, prompt, cond.all_control, extent.desired, vae, models)
@@ -1160,6 +1239,15 @@ def refine(
     out_image = vae_decode(w, vae, sampler, checkpoint.tiled_vae)
     out_image = w.nsfw_filter(out_image, sensitivity=misc.nsfw_filter)
     out_image = scale_to_target(extent, w, out_image, models)
+    if misc.refine_model:
+        upscale_model = w.load_upscale_model(misc.refine_model)
+        out_image = w.refine_image(upscale_model, out_image, extent.target)
+    ref_image = scale_to_target(extent, w, orig_image, models)
+    if misc.color_match > 0:
+        out_image = w.color_match(out_image, ref_image, None, misc.color_match)
+    if cond.edit_reference and misc.difference_mask:
+        diff_mask = w.difference_mask(out_image, ref_image, threshold=0.08, grow=8, blur=15)
+        out_image = w.apply_mask(out_image, diff_mask)
     w.send_image(out_image)
     return w
 
@@ -1189,7 +1277,10 @@ def refine_region(
     in_mask = apply_grow_feather(w, in_mask, inpaint)
     initial_mask = scale_to_initial(extent, w, in_mask, models, is_mask=True)
 
-    prompt, latent = encode_prompt(w, cond, clip, vae, regions, in_image, checkpoint.tiled_vae)
+    prompt, latent = encode_prompt(
+        w, cond, clip, vae, regions, in_image, checkpoint.tiled_vae,
+        width=extent.initial.width, height=extent.initial.height,
+    )
 
     if inpaint.use_inpaint_model and models.control.find(ControlMode.inpaint) is not None:
         cond.control.append(inpaint_control(in_image, initial_mask, models.arch))
@@ -1216,6 +1307,9 @@ def refine_region(
     out_image = w.color_match(out_image, in_image, initial_mask, misc.color_match)
     out_image = w.nsfw_filter(out_image, sensitivity=misc.nsfw_filter)
     out_image = scale_to_target(extent, w, out_image, models)
+    if misc.refine_model:
+        upscale_model = w.load_upscale_model(misc.refine_model)
+        out_image = w.refine_image(upscale_model, out_image, extent.target)
     if extent.target != inpaint.target_bounds.extent:
         out_image = w.crop_image(out_image, inpaint.target_bounds)
         in_mask = w.crop_mask(in_mask, inpaint.target_bounds)
@@ -1368,7 +1462,10 @@ def upscale_tiled(
         tile_cond.regions = [r for r in regions if r is not None]
         tile_model, regions = apply_attention_mask(w, model, tile_cond, clip)
         tile_model = apply_regional_ip_adapter(w, tile_model, tile_cond.regions, no_reshape, models)
-        prompt, latent = encode_prompt(w, tile_cond, clip, vae, regions, tile_image, tiled_vae)
+        prompt, latent = encode_prompt(
+            w, tile_cond, clip, vae, regions, tile_image, tiled_vae,
+            width=bounds.extent.width, height=bounds.extent.height,
+        )
 
         control = [tiled_control(c, i) for c in tile_cond.all_control]
         tile_model, prompt = apply_control(w, tile_model, prompt, control, no_reshape, vae, models)
@@ -1499,6 +1596,8 @@ _layer_replace = {
     Arch.flux2_9b: "image {}",
     Arch.qwen_e_p: "Picture {}",
     Arch.qwen2: "<image{}>",
+    Arch.fibo2: "<image_{}>",
+    Arch.flux3: "<ref_image_{}>",
 }
 _control_instructions = {
     ControlMode.style: "Apply the style from {}.",
@@ -1517,10 +1616,14 @@ def build_instructions(cond: ConditioningInput, arch: Arch, inpaint: InpaintMode
 
     if not cond.edit_reference and arch.supports_edit:
         match inpaint, arch:
-            case InpaintMode.fill | InpaintMode.expand, Arch.flux2_4b | Arch.qwen2:
+            case InpaintMode.fill | InpaintMode.expand, Arch.flux2_4b | Arch.qwen2 | Arch.fibo2:
                 instructions += "Fill the green spaces according to the image.\n"
             case InpaintMode.expand, Arch.flux2_9b:
                 instructions += "Expand the image to fill the empty canvas.\n"
+            case InpaintMode.fill, Arch.flux3:
+                instructions += "Fill the empty areas of <ref_image_0>.\n"
+            case InpaintMode.expand, Arch.flux3:
+                instructions += "Expand <ref_image_0> to fill the empty canvas.\n"
             case InpaintMode.add_object, _:
                 instructions += "Add the object to the scene.\n"
             case InpaintMode.remove_object, _:
@@ -1530,7 +1633,11 @@ def build_instructions(cond: ConditioningInput, arch: Arch, inpaint: InpaintMode
         if instructions != "":
             cond.edit_reference = True
 
-    offset = 2 if cond.edit_reference else 1
+    offset = (
+        (1 if cond.edit_reference else 0)
+        if arch is Arch.flux3
+        else (2 if cond.edit_reference else 1)
+    )
     for i, control in enumerate(cond.control):
         if control.mode.can_substitute_instruction(arch):
             if instruction := _control_instructions.get(control.mode):
@@ -1550,7 +1657,6 @@ def prepare_prompts(
     arch: Arch,
     inpaint: InpaintMode | None = None,
     ref_layers: dict[str, int] | None = None,
-    loras: list[LoraInput] | None = None,
     files: FileLibrary | None = None,
     is_live=False,
 ):
@@ -1563,8 +1669,6 @@ def prepare_prompts(
         "negative_prompt": cond.negative,
     }
     models = style.get_models([])
-    loras = [copy(l) for l in (loras or []) if l.strength != 0]
-    models.loras = unique(models.loras + loras, key=lambda l: l.name)
     ref_layers = ref_layers or {}
     layer_replace = _layer_replace.get(arch, "")
 
@@ -1574,7 +1678,6 @@ def prepare_prompts(
     if cond.positive != meta["prompt"]:
         meta["prompt_eval"] = cond.positive
     cond.positive, extra_loras = extract_loras(cond.positive, files.loras)
-    extra_loras = unique(extra_loras + loras, key=lambda l: l.name)
     cond.positive = replace_layers(cond.positive, ref_layers, layer_replace)
     cond.positive += _collect_lora_triggers(models.loras, files)
     cond.positive = build_instructions(cond, arch, inpaint)
@@ -1663,6 +1766,8 @@ def prepare(
             canvas, arch, ensure(style), perf, downscale=not is_live
         )
         downscale_all_control_images(i.conditioning, canvas, i.images.extent.desired)
+        if style.linked_refine_model:
+            i.upscale = UpscaleInput(style.linked_refine_model)
 
     elif kind is WorkflowKind.inpaint:
         assert isinstance(canvas, Image) and mask and inpaint and style
@@ -1688,6 +1793,8 @@ def prepare(
             canvas, arch, style, perf, downscale=False
         )
         downscale_all_control_images(i.conditioning, canvas.extent, i.images.extent.desired)
+        if style.linked_refine_model:
+            i.upscale = UpscaleInput(style.linked_refine_model)
 
     elif kind is WorkflowKind.refine_region:
         assert isinstance(canvas, Image) and mask and inpaint and style
@@ -1698,6 +1805,8 @@ def prepare(
         i.images.hires_mask = mask.to_image(canvas.extent)
         i.inpaint = InpaintParams.clamped(inpaint)
         downscale_all_control_images(i.conditioning, canvas.extent, i.images.extent.desired)
+        if style.linked_refine_model:
+            i.upscale = UpscaleInput(style.linked_refine_model)
 
     elif kind is WorkflowKind.upscale_tiled:
         assert isinstance(canvas, Image) and style
@@ -1727,6 +1836,7 @@ def prepare(
 
     i.batch_count = 1 if is_live else i.batch_count
     i.color_match = 1.0 if settings.color_match else 0.0
+    i.difference_mask = settings.difference_mask
     i.nsfw_filter = settings.nsfw_filter
     return i
 
@@ -1762,7 +1872,14 @@ def create(i: WorkflowInput, models: ClientModels, comfy_mode=ComfyRunMode.serve
     This should be a pure function, the workflow is entirely defined by the input.
     """
     workflow = ComfyWorkflow(models.node_inputs, comfy_mode)
-    misc = MiscParams(i.batch_count, i.color_match, i.nsfw_filter)
+    misc = MiscParams(
+        i.batch_count, i.color_match, i.nsfw_filter,
+        refine_model=ensure(i.upscale).model
+        if i.kind in [WorkflowKind.generate, WorkflowKind.refine, WorkflowKind.refine_region]
+        and i.upscale
+        else "",
+        difference_mask=i.difference_mask,
+    )
 
     if i.kind is WorkflowKind.generate:
         return generate(
@@ -1882,10 +1999,10 @@ def _get_sampling_lora(style: Style, is_live: bool, model_set: ModelDict, models
 def _collect_lora_triggers(loras: list[LoraInput], files: FileLibrary):
     def trigger_words(lora: LoraInput) -> str:
         if file := files.loras.find(lora.name):
-            return file.meta("lora_triggers", "")
+            return file.meta("lora_triggers", "").strip()
         return ""
 
-    result = " ".join(trigger_words(lora) for lora in loras)
+    result = " ".join(t for lora in loras if (t := trigger_words(lora)))
     return " " + result if result else ""
 
 
@@ -1942,6 +2059,19 @@ def _check_server_has_models(
             _(
                 "The VAE '{vae}' used by style '{style}' is not available on the server",
                 vae=input.vae,
+                style=style_name,
+            )
+        )
+
+    if (
+        input.text_encoder
+        and input.text_encoder != StyleSettings.text_encoder.default
+        and input.text_encoder not in models.text_encoders
+    ):
+        raise ValueError(
+            _(
+                "The text encoder '{te}' used by style '{style}' is not available on the server",
+                te=input.text_encoder,
                 style=style_name,
             )
         )

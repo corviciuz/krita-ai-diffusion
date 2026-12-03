@@ -24,9 +24,9 @@ from .settings_widgets import WarningIcon
 from .switch import SwitchWidget
 from .theme import SignalBlocker, set_text_clipped
 from .widget import (
-    AdvancedSettingsWidget,
     ErrorBox,
     GenerateButton,
+    QueueButton,
     StrengthWidget,
     StyleSelectWidget,
     WorkspaceSelectWidget,
@@ -189,7 +189,14 @@ class UpscaleWidget(QWidget):
         self.upscale_button = GenerateButton(JobKind.upscaling, self)
         self.upscale_button.operation = _("Upscale")
         self.upscale_button.clicked.connect(self.upscale)
-        layout.addWidget(self.upscale_button)
+
+        self.queue_button = QueueButton(supports_batch=False, parent=self)
+        self.queue_button.setFixedHeight(self.upscale_button.height() - 2)
+
+        actions_layout = QHBoxLayout()
+        actions_layout.addWidget(self.upscale_button)
+        actions_layout.addWidget(self.queue_button)
+        layout.addLayout(actions_layout)
 
         self.progress_bar = QProgressBar(self)
         self.progress_bar.setMinimum(0)
@@ -200,11 +207,6 @@ class UpscaleWidget(QWidget):
 
         self.error_box = ErrorBox(self)
         layout.addWidget(self.error_box)
-
-        self.advanced_settings = AdvancedSettingsWidget(
-            supports_batch=False, show_seamless=False, parent=self
-        )
-        layout.addWidget(self.advanced_settings)
 
         layout.addStretch()
 
@@ -222,7 +224,7 @@ class UpscaleWidget(QWidget):
                 bind_combo(model.upscale, "upscaler", self.model_select),
                 bind(model.upscale, "factor", self.factor_widget, "value"),
                 bind_toggle(model.upscale, "use_diffusion", self.refinement_checkbox),
-                bind(model, "active_style", self.style_select, "value"),
+                bind(model, "style", self.style_select, "value"),
                 bind(model.upscale, "strength", self.strength_slider, "value"),
                 bind(model.upscale, "unblur_strength", self.unblur_slider, "value"),
                 bind_combo(model.upscale, "tile_overlap_mode", self.overlap_custom_combo),
@@ -236,10 +238,10 @@ class UpscaleWidget(QWidget):
                 model.regions.added.connect(self._update_prompt),
                 model.regions.removed.connect(self._update_prompt),
                 model.progress_changed.connect(self.update_progress),
-                model.active_style_changed.connect(self._update_style),
+                model.style_changed.connect(self._update_style),
             ]
             self.upscale_button.model = model
-            self.advanced_settings.model = model
+            self.queue_button.model = model
             self._update_prompt()
             self._update_style()
             self._update_overlap()
@@ -264,6 +266,15 @@ class UpscaleWidget(QWidget):
                         self.model_select.addItem(name, file)
                     elif file == UpscalerName.sharp.value:
                         name = f"Sharp ({file.removesuffix('.pth')})"
+                        self.model_select.addItem(name, file)
+                    elif file == UpscalerName.sharp_dejpeg.value:
+                        name = f"Sharp/DeJPEG ({file.removesuffix('.safetensors')})"
+                        self.model_select.addItem(name, file)
+                    elif file == UpscalerName.denoise_strong.value:
+                        name = f"Denoise strong ({file.removesuffix('.pth')})"
+                        self.model_select.addItem(name, file)
+                    elif file == UpscalerName.denoise_light.value:
+                        name = f"Denoise light ({file.removesuffix('.pth')})"
                         self.model_select.addItem(name, file)
                     else:
                         self.model_select.addItem(file, file)
@@ -335,4 +346,7 @@ def _upscaler_order(filename: str):
         UpscalerName.fast_4x.value: 1,
         UpscalerName.quality.value: 2,
         UpscalerName.sharp.value: 3,
+        UpscalerName.sharp_dejpeg.value: 4,
+        UpscalerName.denoise_strong.value: 5,
+        UpscalerName.denoise_light.value: 6,
     }.get(filename, 99)

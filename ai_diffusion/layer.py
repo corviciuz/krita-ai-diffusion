@@ -107,15 +107,18 @@ class Layer(QObject):
 
     @is_visible.setter
     def is_visible(self, value):
-        self._node.setVisible(value)
+        if self._node.visible() != value:
+            self._node.setVisible(value)
 
     def hide(self):
-        self._node.setVisible(False)
-        self.refresh()
+        if self._node.visible():
+            self._node.setVisible(False)
+            self.refresh()
 
     def show(self):
-        self._node.setVisible(True)
-        self.refresh()
+        if not self._node.visible():
+            self._node.setVisible(True)
+            self.refresh()
 
     @property
     def is_active(self):
@@ -127,7 +130,8 @@ class Layer(QObject):
 
     @is_locked.setter
     def is_locked(self, value):
-        self._node.setLocked(value)
+        if self._node.locked() != value:
+            self._node.setLocked(value)
 
     @property
     def bounds(self):
@@ -239,27 +243,9 @@ class Layer(QObject):
             parent.addChildNode(self.node, None)
 
     def refresh(self):
-        e = self._manager.image_extent
-        if e.pixel_count <= 3000 * 2000:
-            self._manager.refresh()
-            return
-
-        # Hacky way of refreshing the projection of a layer, avoids a full document refresh
-        # but adds an undo operation
-        self._node.setBlendingMode(self._node.blendingMode())
-
-        # Alternative for bounded refresh without polluting undo is to use Krita actions,
-        # when two actions cancel each other out they don't add undo entries.
-        # Downside: visibly switches active layer and visibility, annoying flicker
-        # vis = Krita.instance().action("toggle_layer_visibility")
-        # if not self.is_active:
-        #     with RestoreActiveLayer(self._manager):
-        #         self._manager.active = self
-        #         vis.trigger()
-        #         vis.trigger()
-        # else:
-        #     vis.trigger()
-        #     vis.trigger()
+        # Use refreshProjection instead of setBlendingMode to avoid queueing KisNodePropertyListCommand
+        if doc := self._manager._doc:
+            doc.refreshProjection()
 
     def thumbnail(self, size: Extent):
         return self.node.thumbnail(*size)
@@ -595,10 +581,6 @@ class LayerManager(QObject):
         if doc := self._doc:
             return Extent(doc.width(), doc.height())
         return Extent(1, 1)
-
-    def refresh(self):
-        if doc := self._doc:
-            doc.refreshProjection()
 
     def __bool__(self):
         return self._doc is not None

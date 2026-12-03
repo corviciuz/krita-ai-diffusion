@@ -58,6 +58,7 @@ class CheckpointInput:
     checkpoint: str
     version: Arch = Arch.sd15
     vae: str = ""
+    text_encoder: str = ""
     loras: list[LoraInput] = field(default_factory=list)
     clip_skip: int = 0
     v_prediction_zsnr: bool = False
@@ -65,6 +66,12 @@ class CheckpointInput:
     self_attention_guidance: bool = False
     dynamic_caching: bool = False
     tiled_vae: bool = False
+    attention_backend: str = "no"
+    prompt_enhance: bool = False
+    clip_attention_q: float = 1.0
+    clip_attention_k: float = 1.0
+    clip_attention_v: float = 1.0
+    clip_attention_out: float = 1.0
 
 
 @dataclass
@@ -120,6 +127,7 @@ class InpaintMode(Enum):
     add_object = 3
     remove_object = 4
     replace_background = 5
+    custom = 6
 
 
 class InpaintContext(Enum):
@@ -195,6 +203,7 @@ class WorkflowInput:
     control_mode: ControlMode = ControlMode.reference
     batch_count: int = 1
     color_match: float = 0.0
+    difference_mask: bool = False
     nsfw_filter: float = 0.0
     custom_workflow: CustomWorkflowInput | None = None
 

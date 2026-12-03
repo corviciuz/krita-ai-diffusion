@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from ..backend.api import InpaintMode, WorkflowKind
-from ..image import Bounds, ImageCollection
+from ..image import Bounds, Image, ImageCollection
 from ..settings import settings
-from ..style import Style
+from ..style import SamplerPresets, Style
 from ..util import ensure
 
 if TYPE_CHECKING:
@@ -63,7 +63,6 @@ class JobParams:
     frame: tuple[int, int, int] = (0, 0, 0)
     animation_id: str = ""
     resize_canvas: bool = False
-    result_count: int = 1
 
     @staticmethod
     def from_dict(data: dict[str, Any]):
@@ -90,9 +89,16 @@ class JobParams:
     def set_style(self, style: Style, checkpoint: str):
         self.metadata["style"] = style.filename
         self.metadata["checkpoint"] = checkpoint
-        self.metadata["sampler"] = style.sampler
+        preset = SamplerPresets.instance()[style.sampler]
+        if settings.use_named_sampler_presets:
+            self.metadata["sampler"] = style.sampler
+        else:
+            self.metadata["sampler"] = preset.sampler
+        scheduler = style.scheduler or preset.scheduler
+        self.metadata["scheduler"] = scheduler
         self.metadata["steps"] = style.sampler_steps
         self.metadata["guidance"] = style.cfg_scale
+        self.metadata["refine"] = style.linked_refine_model or "none"
 
     def set_control(self, control: control.ControlLayerList):
         self.metadata["control"] = [
@@ -128,6 +134,8 @@ class Job:
     timestamp: datetime
     results: ImageCollection
     in_use: dict[int, bool]
+    generation_time: float | None
+    step_preview: Image | None = None
 
     def __init__(self, id: str | None, kind: JobKind, params: JobParams):
         self.id = id
@@ -136,6 +144,8 @@ class Job:
         self.timestamp = datetime.now(timezone.utc)
         self.results = ImageCollection()
         self.in_use = {}
+        self.generation_time = None
+        self.step_preview = None
 
     def result_was_used(self, index: int):
         return self.in_use.get(index, False)
@@ -151,9 +161,11 @@ class JobQueue(QObject):
     count_changed = pyqtSignal()
     selection_changed = pyqtSignal()
     job_finished = pyqtSignal(Job)
+    job_cancelled = pyqtSignal(Job)
     job_discarded = pyqtSignal(Job)
     result_used = pyqtSignal(Item)
     result_discarded = pyqtSignal(Item)
+    step_preview_updated = pyqtSignal(Job, Image)
 
     def __init__(self):
         super().__init__()
@@ -213,6 +225,7 @@ class JobQueue(QObject):
 
     def notify_cancelled(self, job: Job):
         job.state = JobState.cancelled
+        self.job_cancelled.emit(job)
         self._cancel_earlier_jobs(job)
         self.count_changed.emit()
 

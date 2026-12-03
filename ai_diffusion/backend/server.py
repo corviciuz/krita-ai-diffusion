@@ -136,7 +136,7 @@ class Server:
             self.has_comfy
             and self.version is not None
             and self.version != "incomplete"
-            and (self.version != resources.version or backend_mismatch or not self.has_python)
+            and (backend_mismatch or not self.has_python)
         )
 
         if not self.has_comfy or not (self.has_python or update_required):
@@ -154,8 +154,6 @@ class Server:
         ]
         self.missing_resources += missing_nodes
 
-        model_folders = [self.path, self.comfy_dir]
-        self.missing_resources += find_missing(model_folders, resources.required_models, Arch.all)
         if len(self.missing_resources) > 0:
             self.state = ServerState.missing_resources
         elif update_required:
@@ -167,6 +165,7 @@ class Server:
         else:
             self.state = ServerState.stopped
 
+        model_folders = [self.path, self.comfy_dir]
         self.missing_resources += find_missing(model_folders, resources.required_models)
         self.missing_resources += find_missing(model_folders, resources.default_checkpoints)
         self.missing_resources += find_missing(model_folders, resources.upscale_models)
@@ -435,16 +434,19 @@ class Server:
                 + f" {upgrade_comfy_dir}"
             )
 
-    async def start(self, port: int | None = None):
+    async def start(
+        self, port: int | None = None, state_changed: Callable[[], None] | None = None
+    ):
         last_line = ""
 
         try:
             assert self.state in [ServerState.stopped, ServerState.missing_resources]
             assert self._python_cmd
-            await self._log_python_version()
             self.state = ServerState.starting
+            if state_changed is not None:
+                state_changed()
 
-            args = ["-su", "main.py"]
+            args = ["-su", "main.py", "--disable-partner-nodes", "--disable-auto-launch"]
             env = {}
             if self.backend is ServerBackend.cpu:
                 args.append("--cpu")

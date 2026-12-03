@@ -316,3 +316,26 @@ def test_update_layer_image():
     expected = Image.copy(initial)
     expected.draw_image(new_img, write_bounds.offset, BlendMode.replace)
     assert Image.compare(replacement.get_pixels(), expected) <= 0.001
+
+
+def test_layer_property_noop_and_refresh(monkeypatch):
+    mgr, doc = make_manager()
+    img = Image.create(Extent(4, 4), fill=Qt.GlobalColor.red)
+    layer = mgr.create("Layer", img, Bounds(0, 0, 4, 4))
+
+    calls: list[str] = []
+    orig_vis = layer._node.setVisible
+    orig_lock = layer._node.setLocked
+    monkeypatch.setattr(layer._node, "setVisible", lambda v: (calls.append("vis"), orig_vis(v))[1])
+    monkeypatch.setattr(layer._node, "setLocked", lambda v: (calls.append("lock"), orig_lock(v))[1])
+    monkeypatch.setattr(layer._node, "setBlendingMode", lambda m: calls.append("blend"))
+    monkeypatch.setattr(doc, "refreshProjection", lambda: calls.append("proj"))
+
+    layer.is_visible = True
+    layer.is_locked = False
+    layer.show()
+    assert calls == []
+
+    layer.is_locked = True
+    layer.hide()
+    assert calls == ["lock", "vis", "proj"]

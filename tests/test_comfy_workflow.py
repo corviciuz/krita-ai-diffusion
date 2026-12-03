@@ -4,6 +4,8 @@ from pathlib import Path
 import pytest
 
 from ai_diffusion.backend.comfy_workflow import ComfyObjectInfo, ComfyWorkflow
+from ai_diffusion.backend.resources import Arch
+from ai_diffusion.image import Extent
 
 
 @pytest.fixture(scope="module")
@@ -112,3 +114,109 @@ def test_defaults_legacy_combo(info: ComfyObjectInfo):
     assert inputs["images"] == "img"
     assert inputs["format"] == "PNG"
     assert set(inputs.keys()) == {"images", "format"}
+
+
+def test_model_attention_backend():
+    w = ComfyWorkflow()
+    out = w.model_attention_backend("mock_model", "comfy kitchen attention")  # type: ignore
+    assert w.node(out.node).type == "ModelAttentionBackend"
+    assert w.node(out.node).inputs == {
+        "model": "mock_model",
+        "attention": "comfy kitchen attention",
+    }
+
+
+def test_moss_empty_latent():
+    w = ComfyWorkflow()
+    out = w.empty_latent_image(Extent(1024, 768), Arch.moss)
+    assert w.node(out.node).type == "EmptyFlux2LatentImage"
+    assert w.node(out.node).inputs == {"width": 1024, "height": 768, "batch_size": 1}
+
+
+def test_fibo2_empty_latent():
+    w = ComfyWorkflow()
+    out = w.empty_latent_image(Extent(1024, 768), Arch.fibo2)
+    assert w.node(out.node).type == "EmptyFlux2LatentImage"
+    assert w.node(out.node).inputs == {"width": 1024, "height": 768, "batch_size": 1}
+
+
+def test_text_generate():
+    w = ComfyWorkflow()
+    out = w.text_generate("mock_clip", "cat")  # type: ignore
+    assert w.node(out.node).type == "TextGenerate"
+    assert w.node(out.node).inputs["clip"] == "mock_clip"
+    assert w.node(out.node).inputs["prompt"] == "cat"
+    assert w.node(out.node).inputs["max_length"] == 256
+    assert w.node(out.node).inputs["sampling_mode"] == "off"
+    out2 = w.text_generate("mock_clip", "cat")  # type: ignore
+    assert out.node == out2.node
+
+
+def test_moss_lora_model_only():
+    from ai_diffusion.backend import workflow
+    from ai_diffusion.backend.api import CheckpointInput, LoraInput
+    from ai_diffusion.backend.client import CheckpointInfo, ClientModels
+    from ai_diffusion.backend.resources import ResourceKind, resource_id
+    from ai_diffusion.files import FileFormat
+
+    w = ComfyWorkflow()
+    models = ClientModels()
+    models.checkpoints = {
+        "MOSS": CheckpointInfo("moss.safetensors", Arch.moss, FileFormat.diffusion)
+    }
+    models.resources = {
+        resource_id(ResourceKind.text_encoder, Arch.all, "qwen_35_9b"): "qwen3.5.safetensors",
+        resource_id(ResourceKind.vae, Arch.moss, "default"): "flux2-vae.safetensors",
+    }
+    checkpoint = CheckpointInput("MOSS", Arch.moss, loras=[LoraInput("test_lora.safetensors", 0.7)])
+    _model, _clip, _vae = workflow.load_checkpoint_with_lora(w, checkpoint, models)
+    nodes = {n["class_type"]: n["inputs"] for n in w.root.values()}
+    assert "LoraLoaderModelOnly" in nodes
+    assert "LoraLoader" not in nodes
+    assert nodes["LoraLoaderModelOnly"]["lora_name"] == "test_lora.safetensors"
+    assert nodes["LoraLoaderModelOnly"]["strength_model"] == 0.7
+    assert "SkipLayerGuidanceDiTSimple" in nodes
+    assert nodes["SkipLayerGuidanceDiTSimple"]["single_layers"] == "22"
+
+
+def test_custom_text_encoder():
+    from ai_diffusion.backend import workflow
+    from ai_diffusion.backend.api import CheckpointInput
+    from ai_diffusion.backend.client import CheckpointInfo, ClientModels
+    from ai_diffusion.backend.resources import ResourceKind, resource_id
+    from ai_diffusion.files import FileFormat
+
+    w = ComfyWorkflow()
+    models = ClientModels()
+    models.checkpoints = {
+        "MOSS": CheckpointInfo("moss.safetensors", Arch.moss, FileFormat.diffusion)
+    }
+    models.resources = {
+        resource_id(ResourceKind.text_encoder, Arch.all, "qwen_35_9b"): "qwen3.5.safetensors",
+        resource_id(ResourceKind.vae, Arch.moss, "default"): "flux2-vae.safetensors",
+    }
+    checkpoint = CheckpointInput("MOSS", Arch.moss, text_encoder="my_custom_te.safetensors")
+    _model, _clip, _vae = workflow.load_checkpoint_with_lora(w, checkpoint, models)
+    nodes = {n["class_type"]: n["inputs"] for n in w.root.values()}
+    assert "CLIPLoader" in nodes
+    assert nodes["CLIPLoader"]["clip_name"] == "my_custom_te.safetensors"
+    assert nodes["CLIPLoader"]["type"] == "moss_image"
+
+
+def test_collect_lora_triggers_empty():
+    from ai_diffusion.backend import workflow
+    from ai_diffusion.backend.api import LoraInput
+    from ai_diffusion.files import File, FileCollection, FileFormat, FileLibrary, FileSource
+
+    loras = FileCollection()
+    loras.update(
+        [
+            File("a.safetensors", "a", FileFormat.lora, FileSource.remote),
+            File("b.safetensors", "b", FileFormat.lora, FileSource.remote, metadata={"lora_triggers": "   "}),
+            File("c.safetensors", "c", FileFormat.lora, FileSource.remote, metadata={"lora_triggers": "tag1"}),
+        ],
+        FileSource.remote,
+    )
+    files = FileLibrary(FileCollection(), loras)
+    assert workflow._collect_lora_triggers([LoraInput("a.safetensors", 1.0), LoraInput("b.safetensors", 1.0)], files) == ""
+    assert workflow._collect_lora_triggers([LoraInput("a.safetensors", 1.0), LoraInput("c.safetensors", 1.0)], files) == " tag1"

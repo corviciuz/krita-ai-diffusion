@@ -704,9 +704,6 @@ class Krita(QObject):
     def addDockWidgetFactory(self, factory: DockWidgetFactory) -> None:
         pass
 
-    def dockers(self) -> list:
-        return []
-
     def activeDocument(self) -> Document | None:
         return self._active_document
 
@@ -816,8 +813,14 @@ class DoubleSliderSpinBox(DoubleParseSpinBox):
         self.widget().setDecimals(decimals)
         self._slider.setRange(int(min), int(max))
 
+    def softMinimum(self) -> float:
+        return self.widget().minimum()
+
     def setSoftMinimum(self, min: float):
         pass
+
+    def softMaximum(self) -> float:
+        return self.widget().maximum()
 
     def setSoftMaximum(self, max: float):
         pass
