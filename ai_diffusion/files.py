@@ -364,7 +364,12 @@ class LoraInfoWorker:
             while True:
                 self._pending = False
                 for file in list(self.files):
-                    if file.civitai is not None or file.source is FileSource.unavailable:
+                    needs_triggers = (
+                        isinstance(file.civitai, int) and file.meta("civitai_triggers") is None
+                    )
+                    if (
+                        file.civitai is not None and not needs_triggers
+                    ) or file.source is FileSource.unavailable:
                         continue
                     try:
                         await self._handle_file(file)
@@ -389,14 +394,13 @@ class LoraInfoWorker:
             file.version = version
             file.civitai = model_id
             file.arch = civitai_arch(info.get("baseModel", ""))
-            if trained_words := ", ".join(info.get("trainedWords") or []):
-                self.files.set_meta(file, "civitai_triggers", trained_words)
-            self.files.notify(file)
+            trained_words = ", ".join(info.get("trainedWords") or [])
+            self.files.set_meta(file, "civitai_triggers", trained_words)
             log.info(f"Civitai LoRA collected: {file.name} {file.version}, id {file.civitai}")
         except NetworkError as e:
-            if e.status == 404 and file.civitai is None:
+            if e.status == 404:
                 file.civitai = "not-found"
-                self.files.notify(file)
+                self.files.set_meta(file, "civitai_triggers", "")
             else:
                 self.last_error = str(e)
                 self.files.set_meta(file, "civitai_error", self.last_error)

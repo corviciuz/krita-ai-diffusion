@@ -9,6 +9,7 @@ from PyQt6.QtGui import (
     QColor,
     QCursor,
     QDesktopServices,
+    QIcon,
     QMouseEvent,
     QPalette,
 )
@@ -97,6 +98,28 @@ class _DragHandle(QLabel):
         e.accept()
 
 
+class _TriggerLineEdit(QLineEdit):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.import_button = QToolButton(self)
+        self.import_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.import_button.setIcon(icon("import"))
+        button_size = self.fontMetrics().height() + 4
+        self.import_button.setFixedSize(button_size, button_size)
+        self.import_button.setAutoRaise(True)
+        self.import_button.setCursor(Qt.CursorShape.ArrowCursor)
+        self.import_button.setToolTip(_("Trigger words not found"))
+        self.setTextMargins(0, 0, button_size + 4, 0)
+
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
+        size = self.import_button.size()
+        self.import_button.move(
+            self.width() - size.width() - 2,
+            (self.height() - size.height()) // 2,
+        )
+
+
 class LoraItem(QWidget):
     changed = pyqtSignal()
     removed = pyqtSignal(QWidget)
@@ -180,24 +203,16 @@ class LoraItem(QWidget):
 
         trigger_label = QLabel(_("Trigger words"), parent=self._advanced)
         trigger_help = _("Optional text which is added to the prompt when the LoRA is used")
-        self._trigger_edit = QLineEdit(parent=self._advanced)
+        self._trigger_edit = _TriggerLineEdit(parent=self._advanced)
         self._trigger_edit.setPlaceholderText(trigger_help)
         self._trigger_edit.textChanged.connect(self._set_triggers)
 
-        self._import_triggers_button = QToolButton(parent=self._advanced)
-        self._import_triggers_button.setIcon(icon("import"))
-        self._import_triggers_button.setEnabled(False)
-        self._import_triggers_button.setToolTip(_("Trigger words not found"))
+        self._import_triggers_button = self._trigger_edit.import_button
         self._import_triggers_button.clicked.connect(self._import_triggers)
-
-        trigger_input_layout = QHBoxLayout()
-        trigger_input_layout.setContentsMargins(0, 0, 0, 0)
-        trigger_input_layout.addWidget(self._trigger_edit)
-        trigger_input_layout.addWidget(self._import_triggers_button)
 
         trigger_layout = QVBoxLayout()
         trigger_layout.addWidget(trigger_label)
-        trigger_layout.addLayout(trigger_input_layout)
+        trigger_layout.addWidget(self._trigger_edit)
 
         default_label = QLabel(_("Default Strength"), parent=self._advanced)
         default_frame, self._default_strength_value = create_framed_label("100%", self._advanced)
@@ -269,23 +284,19 @@ class LoraItem(QWidget):
             self._select_lora()
 
     def _update_summary(self):
-        parts: list[str] = []
+        info = ""
         if file := self._current:
-            meta_info = ""
             if file.civitai and file.civitai != "not-found":
-                meta_info = f"{file.name} {file.version or ''}".strip()
+                info = f"{file.name} {file.version or ''}".strip()
             if file.arch:
-                meta_info = f"{meta_info} | {file.arch.value}" if meta_info else file.arch.value
-            if meta_info:
-                parts.append(meta_info)
+                info = f"{info} | {file.arch.value}" if info else file.arch.value
+            tooltip = info or file.id
             if triggers := file.meta("lora_triggers", ""):
-                parts.append(_("Trigger words") + f": {triggers}")
-            tooltip = "\n".join(parts) if parts else file.id
+                tooltip += "\n" + _("Trigger words") + f": {triggers}"
         else:
             tooltip = ""
-        text = "     ".join(parts)
-        self._summary.setText(text)
-        self._summary.setVisible(bool(text))
+        self._summary.setText(info)
+        self._summary.setVisible(bool(info))
         self._select.setToolTip(tooltip)
 
     def _expand(self):
@@ -335,12 +346,15 @@ class LoraItem(QWidget):
             with SignalBlocker(self._trigger_edit):
                 self._trigger_edit.setText(self._current.meta("lora_triggers", ""))
             if civitai_triggers := self._current.meta("civitai_triggers", ""):
-                self._import_triggers_button.setEnabled(True)
+                self._import_triggers_button.setIcon(icon("import"))
                 self._import_triggers_button.setToolTip(
                     _("Trigger words from ComfyUI") + f": {civitai_triggers}"
                 )
             else:
-                self._import_triggers_button.setEnabled(False)
+                btn_size = self._import_triggers_button.iconSize()
+                self._import_triggers_button.setIcon(
+                    QIcon(icon("import").pixmap(btn_size, QIcon.Mode.Disabled))
+                )
                 self._import_triggers_button.setToolTip(_("Trigger words not found"))
             self._show_lora_warnings(self._current)
 
