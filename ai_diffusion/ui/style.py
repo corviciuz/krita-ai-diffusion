@@ -348,7 +348,7 @@ class LoraItem(QWidget):
             if civitai_triggers := self._current.meta("civitai_triggers", ""):
                 self._import_triggers_button.setIcon(icon("import"))
                 self._import_triggers_button.setToolTip(
-                    _("Trigger words from ComfyUI") + f": {civitai_triggers}"
+                    _("Triggers from civitai") + f": {civitai_triggers}"
                 )
             else:
                 btn_size = self._import_triggers_button.iconSize()
