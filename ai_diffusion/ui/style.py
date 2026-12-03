@@ -1277,14 +1277,14 @@ class StylePresets(SettingsTab):
         self._edit_style.set_items(edit_styles)
         refine_models = [(_("None"), "")]
         if client:
-            for file in sorted(client.models.upscalers, key=_upscaler_order):
-                if file in [
-                    UpscalerName.fast_3x.value,
-                    UpscalerName.fast_4x.value,
-                ]:
+            default = client.models.default_upscaler
+            for file in sorted(
+                client.models.upscalers, key=lambda f: (f != default, _upscaler_order(f))
+            ):
+                if file == UpscalerName.fast_4x.value:
                     continue
                 name = file.removesuffix(".safetensors").removesuffix(".pth")
-                if file == UpscalerName.default.value:
+                if file == default:
                     name = f"Default ({name})"
                 elif file == UpscalerName.fast_2x.value:
                     name = f"Fast ({name})"
