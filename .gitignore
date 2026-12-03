@@ -19,6 +19,7 @@ tests/results
 tests/benchmark
 tests/images/inpaint
 krita_ai_diffusion*.zip
+krita-ai-diffusion.zip
 TODO.md
 .idea
 venv
