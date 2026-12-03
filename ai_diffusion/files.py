@@ -148,6 +148,8 @@ class FileCollection(QAbstractListModel):
                     return item.icon
                 case Qt.ItemDataRole.UserRole:
                     return item.id
+                case Qt.ItemDataRole.ToolTipRole:
+                    return item.meta("lora_triggers")
                 case FileCollection.source_role:
                     return item.source.value
                 case _:
@@ -391,12 +393,6 @@ class LoraInfoWorker:
                 self.files.set_meta(file, "lora_triggers", ", ".join(info["trainedWords"]))
             self.files.notify(file)
             log.info(f"Civitai LoRA collected: {file.name} {file.version}, id {file.civitai}")
-            images = info.get("images", [])
-            if images and not file.image and settings.civitai_collection:
-                data = await self._requests.download(images[0]["url"], timeout=30)
-                # A custom preview set while the download was pending takes precedence.
-                if not file.image:
-                    self.files.set_image(file, QImage.fromData(data))
         except NetworkError as e:
             if e.status == 404 and file.civitai is None:
                 file.civitai = "not-found"

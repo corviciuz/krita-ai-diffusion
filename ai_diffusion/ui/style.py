@@ -4,17 +4,13 @@ from pathlib import Path
 from typing import cast
 
 from krita import Krita
-from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QPoint, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QCursor,
     QDesktopServices,
-    QImage,
     QMouseEvent,
-    QPainter,
-    QPainterPath,
     QPalette,
-    QPixmap,
 )
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -22,14 +18,12 @@ from PyQt6.QtWidgets import (
     QCompleter,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
-    QSizePolicy,
     QSpinBox,
     QToolButton,
     QVBoxLayout,
@@ -103,22 +97,6 @@ class _DragHandle(QLabel):
         e.accept()
 
 
-class LoraThumbnail(QLabel):
-    def paintEvent(self, a0):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(self.rect()), 4, 4)
-        painter.setClipPath(path)
-        painter.fillRect(self.rect(), self.palette().color(QPalette.ColorRole.Base))
-        pixmap = self.pixmap()
-        if not pixmap.isNull():
-            painter.drawPixmap(self.rect(), pixmap, pixmap.rect())
-        if not self.isEnabled():
-            painter.fillRect(self.rect(), QColor(128, 128, 128, 160))
-
-
 class LoraItem(QWidget):
     changed = pyqtSignal()
     removed = pyqtSignal(QWidget)
@@ -153,6 +131,14 @@ class LoraItem(QWidget):
         self._select.setMaxVisibleItems(20)
         self._select.setMinimumWidth(200)
         self._select.currentIndexChanged.connect(self._select_lora)
+
+        expander_layout = QHBoxLayout()
+        expander_layout.setContentsMargins(0, 0, 0, 0)
+        expander_layout.setSpacing(0)
+        expander_layout.addWidget(self._drag_handle)
+        expander_layout.addWidget(self._advanced_button)
+        expander_layout.addWidget(self._select)
+
         self._warning_icon = WarningIcon(self)
 
         self._enabled = SwitchWidget(self)
@@ -176,34 +162,13 @@ class LoraItem(QWidget):
         self._remove.setIcon(icon("discard"))
         self._remove.clicked.connect(self.remove)
 
-        self._thumbnail = LoraThumbnail(self)
-        self._thumbnail.setFixedSize(56, 56)
-        self._thumbnail.setToolTip(_("Right click to set a preview image"))
-        self._thumbnail.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self._thumbnail.customContextMenuRequested.connect(self._preview_menu)
-
-        self._summary = QLabel(self)
-        self._summary.setPalette(grey_text)
-        self._summary.setTextFormat(Qt.TextFormat.PlainText)
-        self._summary.setMinimumWidth(0)
-        self._summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-
-        strength_layout = QHBoxLayout()
-        strength_layout.setContentsMargins(0, 0, 0, 0)
-        strength_layout.addWidget(self._strength)
-        strength_layout.addWidget(self._warning_icon)
-
-        item_layout = QGridLayout()
+        item_layout = QHBoxLayout()
         item_layout.setContentsMargins(0, 0, 0, 0)
-        item_layout.addWidget(self._drag_handle, 0, 0, 2, 1)
-        item_layout.addWidget(self._enabled, 0, 1)
-        item_layout.addWidget(self._advanced_button, 1, 1)
-        item_layout.addWidget(self._thumbnail, 0, 2, 2, 1)
-        item_layout.addWidget(self._select, 0, 3)
-        item_layout.addLayout(strength_layout, 0, 4)
-        item_layout.addWidget(self._remove, 0, 5)
-        item_layout.addWidget(self._summary, 1, 3, 1, 3)
-        item_layout.setColumnStretch(3, 3)
+        item_layout.addLayout(expander_layout, 3)
+        item_layout.addWidget(self._enabled)
+        item_layout.addWidget(self._strength, 1)
+        item_layout.addWidget(self._warning_icon)
+        item_layout.addWidget(self._remove)
 
         self._advanced = QWidget(self)
         self._advanced.setVisible(False)
@@ -243,6 +208,21 @@ class LoraItem(QWidget):
         self._file_id_label = QLabel(parent=self._advanced)
         self._file_id_label.setFont(small_font)
         self._file_id_label.setPalette(grey_text)
+        self._file_id_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+
+        self._summary = QLabel(self._advanced)
+        self._summary.setFont(small_font)
+        self._summary.setPalette(grey_text)
+        self._summary.setTextFormat(Qt.TextFormat.PlainText)
+        self._summary.setWordWrap(True)
+        self._summary.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self._summary.setVisible(False)
+
+        info_layout = QHBoxLayout()
+        info_layout.setContentsMargins(0, 0, 0, 0)
+        info_layout.setSpacing(12)
+        info_layout.addWidget(self._file_id_label)
+        info_layout.addWidget(self._summary, 1)
 
         self._file_path_label = QLabel(parent=self._advanced)
         self._file_path_label.setFont(small_font)
@@ -252,7 +232,7 @@ class LoraItem(QWidget):
         advanced_layout.setContentsMargins(3, 2, 0, 2)
         advanced_layout.addWidget(self._warning_text)
         advanced_layout.addLayout(meta_layout)
-        advanced_layout.addWidget(self._file_id_label)
+        advanced_layout.addLayout(info_layout)
         advanced_layout.addWidget(self._file_path_label)
 
         line = QFrame(self)
@@ -274,71 +254,28 @@ class LoraItem(QWidget):
         self.setLayout(layout)
 
         root.files.loras.dataChanged.connect(self._update)
-        self._update_preview()
         if self._loras.rowCount() > 0:
             self._select_lora()
 
-    def resizeEvent(self, a0):
-        super().resizeEvent(a0)
-        self._update_summary()
-
     def _update_summary(self):
-        text = ""
+        parts: list[str] = []
         if file := self._current:
-            text = (
-                f"{file.name} {file.version or ''}".strip()
-                if file.civitai and file.civitai != "not-found"
-                else file.id
-            )
+            meta_info = ""
+            if file.civitai and file.civitai != "not-found":
+                meta_info = f"{file.name} {file.version or ''}".strip()
             if file.arch:
-                text += f" | {file.arch.value}"
+                meta_info = f"{meta_info} | {file.arch.value}" if meta_info else file.arch.value
+            if meta_info:
+                parts.append(meta_info)
             if triggers := file.meta("lora_triggers", ""):
-                text += "     " + _("Trigger words") + f": {triggers}"
-        self._summary.setToolTip(text)
-        self._summary.setText(
-            self._summary.fontMetrics().elidedText(
-                text, Qt.TextElideMode.ElideRight, self._summary.width()
-            )
-        )
-
-    def _update_preview(self):
-        path = root.files.loras.image_path(self._current) if self._current else None
-        pixmap = QPixmap(str(path)) if path else QPixmap()
-        if pixmap.isNull():
-            pixmap = icon("puzzle-bg", dark=True).pixmap(56, 56)
-        self._thumbnail.setPixmap(
-            pixmap.scaled(
-                56,
-                56,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        )
-
-    def _preview_menu(self, position):
-        if not self._current:
-            return
-        menu = QMenu(self)
-        canvas = menu.addAction(_("Use current canvas"))
-        assert canvas is not None
-        canvas.setEnabled(root.active_model.document.is_valid)
-        open_file = menu.addAction(_("Open file..."))
-        action = menu.exec(self._thumbnail.mapToGlobal(position))
-        try:
-            if action == canvas:
-                image = root.active_model.document.get_image().to_pixmap().toImage()
-            elif action == open_file:
-                filename, _filter = QFileDialog.getOpenFileName(
-                    self, _("Select preview image"), "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
-                )
-                if not filename:
-                    return
-                image = QImage(filename)
-            else:
-                return
-            root.files.loras.set_image(self._current, image)
-        except Exception as e:
-            QMessageBox.warning(self, _("Preview image"), str(e))
+                parts.append(_("Trigger words") + f": {triggers}")
+            tooltip = "\n".join(parts) if parts else file.id
+        else:
+            tooltip = ""
+        text = "     ".join(parts)
+        self._summary.setText(text)
+        self._summary.setVisible(bool(text))
+        self._select.setToolTip(tooltip)
 
     def _expand(self):
         self._advanced.setVisible(self._advanced_button.isChecked())
@@ -366,9 +303,7 @@ class LoraItem(QWidget):
         enabled = self._enabled.isChecked()
         self._select.setEnabled(enabled)
         self._strength.setEnabled(enabled)
-        self._thumbnail.setEnabled(enabled)
         self._update_summary()
-        self._update_preview()
         if self._current:
             self._file_id_label.setText(f"ID: {self._current.id}")
             if FileSource.local in self._current.source and self._current.path:
