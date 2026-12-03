@@ -94,7 +94,7 @@ class Arch(Enum):
     zimage = "Z-Image"
     ernie = "ERNIE Image"
     krea2 = "Krea 2"
-    moss = "MOSS"
+    moss = "Moss"
     fibo2 = "Fibo 2.0"
 
     auto = "Automatic"
@@ -878,7 +878,7 @@ search_paths: dict[str, list[str]] = {
     resource_id(ResourceKind.text_encoder, Arch.all, "ministral"): ["ministral-3-3b", "ministral"],
     resource_id(ResourceKind.text_encoder, Arch.all, "qwen_3vl_4b"): ["qwen3vl_4b", "qwen_3vl_4b", "qwen3-vl-4b", "fibo"],
     resource_id(ResourceKind.text_encoder, Arch.all, "qwen_3vl_8b"): ["qwen3vl_8b", "qwen_3vl_8b", "qwen3-vl-8b"],
-    resource_id(ResourceKind.text_encoder, Arch.all, "qwen_35_9b"): ["qwen_3.5_9b", "qwen35_9b", "qwen_35_9b", "qwen3.5-9b", "qwen3.5_9b"],
+    resource_id(ResourceKind.text_encoder, Arch.all, "qwen_35_9b"): ["qwen_3.5_9b", "qwen35_9b", "qwen_35_9b", "qwen3.5-9b", "qwen3.5_9b", "qwen35-9b"],
     resource_id(ResourceKind.vae, Arch.sd15, "default"): ["vae-ft-mse-840000-ema"],
     resource_id(ResourceKind.vae, Arch.sdxl, "default"): ["sdxl_vae"],
     resource_id(ResourceKind.vae, Arch.illu, "default"): ["sdxl_vae"],
