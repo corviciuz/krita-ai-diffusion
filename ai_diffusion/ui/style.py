@@ -184,9 +184,20 @@ class LoraItem(QWidget):
         self._trigger_edit.setPlaceholderText(trigger_help)
         self._trigger_edit.textChanged.connect(self._set_triggers)
 
+        self._import_triggers_button = QToolButton(parent=self._advanced)
+        self._import_triggers_button.setIcon(icon("import"))
+        self._import_triggers_button.setEnabled(False)
+        self._import_triggers_button.setToolTip(_("Trigger words not found"))
+        self._import_triggers_button.clicked.connect(self._import_triggers)
+
+        trigger_input_layout = QHBoxLayout()
+        trigger_input_layout.setContentsMargins(0, 0, 0, 0)
+        trigger_input_layout.addWidget(self._trigger_edit)
+        trigger_input_layout.addWidget(self._import_triggers_button)
+
         trigger_layout = QVBoxLayout()
         trigger_layout.addWidget(trigger_label)
-        trigger_layout.addWidget(self._trigger_edit)
+        trigger_layout.addLayout(trigger_input_layout)
 
         default_label = QLabel(_("Default Strength"), parent=self._advanced)
         default_frame, self._default_strength_value = create_framed_label("100%", self._advanced)
@@ -323,6 +334,14 @@ class LoraItem(QWidget):
                 self._default_strength_button.setEnabled(self._strength.value() != 100)
             with SignalBlocker(self._trigger_edit):
                 self._trigger_edit.setText(self._current.meta("lora_triggers", ""))
+            if civitai_triggers := self._current.meta("civitai_triggers", ""):
+                self._import_triggers_button.setEnabled(True)
+                self._import_triggers_button.setToolTip(
+                    _("Trigger words from ComfyUI") + f": {civitai_triggers}"
+                )
+            else:
+                self._import_triggers_button.setEnabled(False)
+                self._import_triggers_button.setToolTip(_("Trigger words not found"))
             self._show_lora_warnings(self._current)
 
     def _select_lora(self):
@@ -341,6 +360,16 @@ class LoraItem(QWidget):
         value = self._trigger_edit.text()
         if self._current and self._current.meta("lora_triggers") != value:
             root.files.loras.set_meta(self._current, "lora_triggers", value)
+
+    def _import_triggers(self):
+        if not self._current:
+            return
+        if triggers := self._current.meta("civitai_triggers", ""):
+            current = self._trigger_edit.text().strip()
+            if not current:
+                self._trigger_edit.setText(triggers)
+            elif triggers not in current:
+                self._trigger_edit.setText(f"{current}, {triggers}")
 
     def _set_default_strength(self):
         if self._current and self._current.meta("lora_strength") != self.strength:

@@ -149,7 +149,7 @@ class FileCollection(QAbstractListModel):
                 case Qt.ItemDataRole.UserRole:
                     return item.id
                 case Qt.ItemDataRole.ToolTipRole:
-                    return item.meta("lora_triggers")
+                    return item.meta("lora_triggers") or item.meta("civitai_triggers")
                 case FileCollection.source_role:
                     return item.source.value
                 case _:
@@ -389,8 +389,8 @@ class LoraInfoWorker:
             file.version = version
             file.civitai = model_id
             file.arch = civitai_arch(info.get("baseModel", ""))
-            if not file.meta("lora_triggers") and info.get("trainedWords"):
-                self.files.set_meta(file, "lora_triggers", ", ".join(info["trainedWords"]))
+            if trained_words := ", ".join(info.get("trainedWords") or []):
+                self.files.set_meta(file, "civitai_triggers", trained_words)
             self.files.notify(file)
             log.info(f"Civitai LoRA collected: {file.name} {file.version}, id {file.civitai}")
         except NetworkError as e:
