@@ -209,6 +209,13 @@
         "minimum_steps": 4,
         "cfg": 7.0
     },
+    "ER SDE Simple": {
+        "sampler": "er_sde",
+        "scheduler": "simple",
+        "steps": 25,
+        "minimum_steps": 4,
+        "cfg": 2.5
+    },
     "Gradien Estimation": {
         "sampler": "gradient_estimation",
         "scheduler": "normal",

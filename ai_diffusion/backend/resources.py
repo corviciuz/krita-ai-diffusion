@@ -11,10 +11,10 @@ from typing import Any, NamedTuple
 # Version identifier for all the resources defined here. This is used as the server version.
 # It usually follows the plugin version, but not all new plugin versions also require a server update.
 
-version = "1.54.0"
+version = "2.0.0"
 
 comfy_url = "https://github.com/comfyanonymous/ComfyUI"
-comfy_version = "87c32827017c50c6a629da941439015b4ad656e6"
+comfy_version = "9e7bef501473f86a55fa6a2a6b8eb651e0f1ceac"
 
 class CustomNode(NamedTuple):
     name: str
@@ -43,14 +43,14 @@ required_custom_nodes = [
         "External Tooling Nodes",
         "comfyui-tooling-nodes",
         "https://github.com/Acly/comfyui-tooling-nodes",
-        "b3ae4aa2d98f6ac4284ddbe261e3559c94bd652b",
+        "4d5ee9add6f7775085d868f079a9cdfdcf1382c2",
         ["ETN_LoadImageCache", "ETN_SaveImageCache", "ETN_Translate"],
     ),
     CustomNode(
         "Inpaint Nodes",
         "comfyui-inpaint-nodes",
         "https://github.com/Acly/comfyui-inpaint-nodes",
-        "bd6d8fd5104d539187dfb172d07352215c09fcaa",
+        "5b7681746fe19e563113d27366ba85236bc1ba5b",
         [
             "INPAINT_LoadFooocusInpaint",
             "INPAINT_ShrinkMask",
