@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from enum import Enum
 from time import time
 from typing import Any
@@ -106,6 +107,7 @@ class _HistoryResult:
     kind: JobKind = JobKind.diffusion
     in_use: dict[int, bool] = field(default_factory=dict)
     generation_time: float | None = None
+    timestamp: str = ""
 
     @staticmethod
     def from_dict(data: dict[str, Any]):
@@ -204,6 +206,8 @@ class ModelSync:
             )
             if images_bytes:
                 job = model.jobs.add_job(Job(item.id, item.kind, item.params))
+                if item.timestamp:
+                    job.timestamp = datetime.fromisoformat(item.timestamp)
                 job.in_use = item.in_use
                 job.generation_time = item.generation_time
                 results = ImageCollection.from_bytes_lazy(
@@ -315,6 +319,7 @@ class ModelSync:
                 job.kind,
                 job.in_use,
                 job.generation_time,
+                job.timestamp.isoformat(),
             )
         )
         self._memory_used[slot] = image_data.size()
