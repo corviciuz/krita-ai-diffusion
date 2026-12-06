@@ -382,11 +382,20 @@ class StyleSelectWidget(QWidget):
             for style in remaining:
                 icon = theme.checkpoint_icon(resolve_arch(style, client))
                 self._combo.addItem(icon, style.name, style.filename)
-            self._combo.setCurrentText(self._value.name)
+            idx = self._combo.findData(self._value.filename)
+            if idx >= 0:
+                self._combo.setCurrentIndex(idx)
+
+    def _sync_combo(self):
+        idx = self._combo.findData(self._value.filename)
+        if idx >= 0 and self._combo.currentIndex() != idx:
+            with SignalBlocker(self._combo):
+                self._combo.setCurrentIndex(idx)
 
     def change_style(self):
         filename = self._combo.currentData()
         if filename is None:
+            self._sync_combo()
             return  # separator item selected
         style = next((s for s in self._styles if s.filename == filename), None)
         if style is None or style == self._value:
@@ -418,8 +427,9 @@ class StyleSelectWidget(QWidget):
             if style not in self._styles:
                 self.update_styles()
             else:
-                idx = self._combo.findData(style.filename)
-                self._combo.setCurrentIndex(idx)
+                self._sync_combo()
+        elif self._combo.currentData() != style.filename:
+            self._sync_combo()
 
 
 class PromptHighlighter(QSyntaxHighlighter):
