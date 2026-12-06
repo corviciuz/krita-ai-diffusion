@@ -136,6 +136,8 @@ class Job:
     in_use: dict[int, bool]
     generation_time: float | None
     step_preview: Image | None = None
+    thumbnails: list[Image] | None = None
+    _tracked_memory_mb: float = 0.0
 
     def __init__(self, id: str | None, kind: JobKind, params: JobParams):
         self.id = id
@@ -146,6 +148,8 @@ class Job:
         self.in_use = {}
         self.generation_time = None
         self.step_preview = None
+        self.thumbnails = None
+        self._tracked_memory_mb = 0.0
 
     def result_was_used(self, index: int):
         return self.in_use.get(index, False)
@@ -165,6 +169,7 @@ class JobQueue(QObject):
     job_discarded = pyqtSignal(Job)
     result_used = pyqtSignal(Item)
     result_discarded = pyqtSignal(Item)
+    results_loaded = pyqtSignal(Job)
     step_preview_updated = pyqtSignal(Job, Image)
 
     def __init__(self):
@@ -204,10 +209,24 @@ class JobQueue(QObject):
         return job is not None and item.image < len(job.results)
 
     def set_results(self, job: Job, results: ImageCollection):
+        self._memory_usage -= job._tracked_memory_mb
         job.results = results
+        job.thumbnails = None
         if job.kind in [JobKind.diffusion, JobKind.animation]:
-            self._memory_usage += results.size / (1024**2)
+            job._tracked_memory_mb = results.size / (1024**2)
+            self._memory_usage += job._tracked_memory_mb
             self.prune(keep=job)
+        else:
+            job._tracked_memory_mb = 0.0
+
+    def notify_results_loaded(self, job: Job, thumbnails: list[Image] | None = None):
+        if thumbnails is not None:
+            job.thumbnails = thumbnails
+        if job.kind in [JobKind.diffusion, JobKind.animation]:
+            new_mb = job.results.size / (1024**2)
+            self._memory_usage += new_mb - job._tracked_memory_mb
+            job._tracked_memory_mb = new_mb
+        self.results_loaded.emit(job)
 
     def notify_started(self, job: Job):
         if job.state is not JobState.executing:
@@ -246,7 +265,8 @@ class JobQueue(QObject):
 
     def _discard_job(self, job: Job):
         self._entries.remove(job)
-        self._memory_usage -= job.results.size / (1024**2)
+        self._memory_usage -= job._tracked_memory_mb
+        job._tracked_memory_mb = 0.0
         self.job_discarded.emit(job)
 
     def prune(self, keep: Job):
@@ -261,7 +281,11 @@ class JobQueue(QObject):
         for i in range(index, len(job.results) - 1):
             job.in_use[i] = job.in_use.get(i + 1, False)
         img = job.results.remove(index)
-        self._memory_usage -= img.size / (1024**2)
+        if job.thumbnails is not None and index < len(job.thumbnails):
+            job.thumbnails.pop(index)
+        removed_mb = img.size / (1024**2)
+        job._tracked_memory_mb = max(0.0, job._tracked_memory_mb - removed_mb)
+        self._memory_usage = max(0.0, self._memory_usage - removed_mb)
         self.result_discarded.emit(self.Item(job_id, index))
 
     def clear(self):

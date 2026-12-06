@@ -867,13 +867,44 @@ class DummyImage(Image):
 
 class ImageCollection:
     _items: list[Image]
+    _lazy_data: QByteArray | None
+    _lazy_offsets: list[int] | None
+    _on_loaded: Callable[[ImageCollection], None] | None
 
     def __init__(self, items: Iterable[Image] | None = None):
         self._items = []
+        self._lazy_data = None
+        self._lazy_offsets = None
+        self._on_loaded = None
         if items is not None:
             self.append(items)
 
+    @property
+    def is_loaded(self):
+        return self._lazy_data is None
+
+    def decode_lazy(self) -> list[Image]:
+        if self._lazy_data is None or self._lazy_offsets is None:
+            return self._items
+        return ImageCollection.decode_bytes(self._lazy_data, self._lazy_offsets)
+
+    def commit_lazy(self, items: list[Image]):
+        if self._lazy_data is None:
+            return
+        self._items = items
+        self._lazy_data = None
+        self._lazy_offsets = None
+        cb = self._on_loaded
+        self._on_loaded = None
+        if cb is not None:
+            cb(self)
+
+    def ensure_loaded(self):
+        if self._lazy_data is not None:
+            self.commit_lazy(self.decode_lazy())
+
     def append(self, items: Image | Iterable[Image]):
+        self.ensure_loaded()
         if isinstance(items, ImageCollection):
             self._items.extend(items)
         elif isinstance(items, Image):
@@ -883,6 +914,7 @@ class ImageCollection:
                 self.append(item)
 
     def map(self, func: Callable[[Image], Image]):
+        self.ensure_loaded()
         result = []
         for img in self._items:
             r = func(img)
@@ -891,26 +923,30 @@ class ImageCollection:
         return ImageCollection(result)
 
     def each(self, func: Callable[[Image], None]):
+        self.ensure_loaded()
         for img in self._items:
             func(img)
 
     def remove(self, index: int):
+        self.ensure_loaded()
         return self._items.pop(index)
 
     def save(self, filepath: Path | str):
         filepath = Path(filepath)
         suffix = filepath.suffix
         filepath = filepath.with_suffix("")
-        for i, img in enumerate(self._items):
+        for i, img in enumerate(self):
             img.save(filepath.with_name(f"{filepath.name}_{i}").with_suffix(suffix))
 
     def debug_save(self, name):
-        for i, img in enumerate(self._items):
+        for i, img in enumerate(self):
             img.debug_save(f"{name}_{i}")
 
     @property
     def size(self):
-        return sum(i.size for i in self)
+        if self._lazy_data is not None:
+            return 0
+        return sum(i.size for i in self._items)
 
     def to_bytes(self, format=ImageFileFormat.webp, quality: int | None = None):
         offsets = []
@@ -924,11 +960,11 @@ class ImageCollection:
         return data, offsets
 
     @staticmethod
-    def from_bytes(data: QByteArray | bytes, offsets: list[int]):
+    def decode_bytes(data: QByteArray | bytes, offsets: list[int]) -> list[Image]:
         if isinstance(data, bytes):
             data = QByteArray(data)
 
-        images = ImageCollection()
+        images: list[Image] = []
         buffer = QBuffer(data)
         buffer.open(QBuffer.OpenModeFlag.ReadOnly)
         for offset in offsets:
@@ -936,6 +972,24 @@ class ImageCollection:
             images.append(Image.from_bytes(buffer))
         buffer.close()
         return images
+
+    @staticmethod
+    def from_bytes(data: QByteArray | bytes, offsets: list[int]):
+        return ImageCollection(ImageCollection.decode_bytes(data, offsets))
+
+    @staticmethod
+    def from_bytes_lazy(
+        data: QByteArray | bytes,
+        offsets: list[int],
+        on_loaded: Callable[[ImageCollection], None] | None = None,
+    ):
+        if isinstance(data, bytes):
+            data = QByteArray(data)
+        col = ImageCollection()
+        col._lazy_data = data
+        col._lazy_offsets = list(offsets)
+        col._on_loaded = on_loaded
+        return col
 
     def to_base64(self, format=ImageFileFormat.png):
         bytes, offsets = self.to_bytes(format)
@@ -947,12 +1001,16 @@ class ImageCollection:
         return ImageCollection.from_bytes(bytes, offsets)
 
     def __len__(self):
+        if self._lazy_offsets is not None:
+            return len(self._lazy_offsets)
         return len(self._items)
 
     def __getitem__(self, i: int):
+        self.ensure_loaded()
         return self._items[i]
 
     def __iter__(self):
+        self.ensure_loaded()
         return iter(self._items)
 
 

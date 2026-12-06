@@ -157,6 +157,8 @@ class AnimationWidget(QWidget):
             self.update_mode()
             self.update_target_layers()
             self.preview_area.clear()
+            if not model.animation.batch_mode:
+                model.animation._update_target_image()
 
     def update_progress(self):
         self.progress_bar.setValue(int(self.model.progress * 100))
@@ -200,6 +202,8 @@ class AnimationWidget(QWidget):
 
     def show_result(self, image: Image):
         target = Extent.from_qsize(self.preview_area.size())
+        if target.width <= 0 or target.height <= 0:
+            target = Extent(256, 256)
         img = Image.scale_to_fit(image, target)
         self.preview_area.setPixmap(img.to_pixmap())
         self.preview_area.setMinimumSize(256, 256)

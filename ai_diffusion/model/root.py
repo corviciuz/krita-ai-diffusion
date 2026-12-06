@@ -37,6 +37,7 @@ class Root(QObject):
         sync: ModelSync | None = None
 
     model_created = pyqtSignal(DocumentModel)
+    model_removed = pyqtSignal(DocumentModel)
 
     def __init__(self):
         super().__init__()
@@ -60,7 +61,18 @@ class Root(QObject):
 
     def prune_models(self):
         # Remove models for documents that have been closed
-        self._models = [m for m in self._models if m.model.document.is_valid]
+        kept: list[Root.PerDocument] = []
+        removed: list[Root.PerDocument] = []
+        for entry in self._models:
+            if entry.model.document.is_valid:
+                kept.append(entry)
+            else:
+                removed.append(entry)
+        self._models = kept
+        for entry in removed:
+            if entry.sync is not None:
+                entry.sync.cancel()
+            self.model_removed.emit(entry.model)
 
     def create_model(self, doc: KritaDocument):
         model = DocumentModel(doc, self._connection, self._workflows)

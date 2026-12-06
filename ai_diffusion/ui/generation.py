@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from textwrap import wrap as wrap_text
 from typing import ClassVar, cast
+from weakref import WeakKeyDictionary
 
 from PyQt6.QtCore import (
     QEvent,
@@ -27,6 +28,7 @@ from PyQt6.QtGui import (
     QPainter,
     QPalette,
     QPen,
+    QPixmap,
 )
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -41,6 +43,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QStackedWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -71,6 +74,8 @@ from .widget import (
     create_wide_tool_button,
 )
 
+_thumbnail_cache: WeakKeyDictionary[Job, dict[int, tuple[bool, QIcon]]] = WeakKeyDictionary()
+
 
 class HistoryWidget(QListWidget):
     _model: DocumentModel
@@ -81,6 +86,7 @@ class HistoryWidget(QListWidget):
 
     _thumb_size = 96
     _applied_icon = Image.load(theme.icon_path / "star.png")
+    _placeholder_icon: ClassVar[QIcon | None] = None
     _list_css = f"""
         QListWidget {{ background-color: transparent; }}
         QListWidget::item:selected {{ border: 1px solid {theme.grey}; }}
@@ -154,10 +160,27 @@ class HistoryWidget(QListWidget):
             jobs.job_discarded.connect(self.remove),
             jobs.result_used.connect(self.update_image_thumbnail),
             jobs.result_discarded.connect(self.remove_image),
+            jobs.results_loaded.connect(self._on_results_loaded),
             jobs.step_preview_updated.connect(self.update_step_preview),
         ]
         self.rebuild()
         self.update_selection()
+
+    def cleanup(self):
+        Binding.disconnect_all(self._connections)
+        try:
+            settings.changed.disconnect(self._refresh_tooltips)
+        except TypeError:
+            pass
+
+    @classmethod
+    def _get_placeholder_icon(cls) -> QIcon:
+        if cls._placeholder_icon is None:
+            size = cls._thumb_size * 2
+            pixmap = QPixmap(size, size)
+            pixmap.fill(QColor(128, 128, 128, 32))
+            cls._placeholder_icon = QIcon(pixmap)
+        return cls._placeholder_icon
 
     def add(self, job: Job):
         if not self.is_finished(job):
@@ -188,18 +211,41 @@ class HistoryWidget(QListWidget):
             header.setTextAlignment(Qt.AlignmentFlag.AlignLeft)
             self.addItem(header)
 
+        is_loaded = job.results.is_loaded
+        count = len(job.results)
         if job.kind is JobKind.diffusion:
-            if job.params.is_layered:
-                self._add_item(job, QListWidgetItem(self._image_thumbnail(job, 0), None))
-            else:
-                for i, img in enumerate(job.results):
-                    self._add_item(job, QListWidgetItem(self._image_thumbnail(job, i), None), i)
+            item_count = 1 if job.params.is_layered else count
+            for i in range(item_count):
+                icon = self._image_thumbnail(job, i) if is_loaded else self._get_placeholder_icon()
+                self._add_item(job, QListWidgetItem(icon, None), i)
 
         if job.kind is JobKind.animation:
-            item = AnimatedListItem([
-                self._image_thumbnail(job, i) for i in range(len(job.results))
-            ])
-            self._add_item(job, item)
+            if is_loaded:
+                icons = [self._image_thumbnail(job, i) for i in range(count)]
+            else:
+                icons = [self._get_placeholder_icon()]
+            self._add_item(job, AnimatedListItem(icons))
+
+    def _on_results_loaded(self, job: Job):
+        if job.id is None:
+            return
+        found = False
+        for row in range(self.count() - 1, -1, -1):
+            item = self.item(row)
+            if item is None:
+                continue
+            item_job_id, index = self.item_info(item)
+            if item_job_id != job.id:
+                if found:
+                    break
+                continue
+            found = True
+            if index is None:
+                continue
+            if isinstance(item, AnimatedListItem):
+                item.set_images([self._image_thumbnail(job, i) for i in range(len(job.results))])
+            elif index < len(job.results):
+                item.setIcon(self._image_thumbnail(job, index))
 
     def update_step_preview(self, job: Job, image: Image):
         if job.id is None:
@@ -334,6 +380,8 @@ class HistoryWidget(QListWidget):
         self._remove_items(ensure(job.id))
 
     def remove_image(self, id: JobQueue.Item):
+        if job := self._model.jobs.find(id.job):
+            _thumbnail_cache.pop(job, None)
         self._remove_items(id.job, id.image)
 
     def _remove_items(self, job_id: str, image_index: int = -1):
@@ -450,9 +498,15 @@ class HistoryWidget(QListWidget):
 
     def rebuild(self):
         self._auto_scroll = True
-        self.clear()
-        for job in filter(self.is_finished, self._model.jobs):
-            self.add(job)
+        self._last_job_params = None
+        with theme.SignalBlocker(self):
+            self.setUpdatesEnabled(False)
+            try:
+                self.clear()
+                for job in filter(self.is_finished, self._model.jobs):
+                    self.add(job)
+            finally:
+                self.setUpdatesEnabled(True)
         self.scrollToBottom()
 
     def item_info(self, item: QListWidgetItem) -> tuple[str, int]:  # job id, image index
@@ -516,15 +570,25 @@ class HistoryWidget(QListWidget):
         )
 
     def _image_thumbnail(self, job: Job, index: int):
-        image = job.results[index]
-        # Use 2x thumb size for good quality on high-DPI screens
-        thumb = Image.scale_to_fit(image, Extent(self._thumb_size * 2, self._thumb_size * 2))
+        used = job.result_was_used(index)
+        job_cache = _thumbnail_cache.setdefault(job, {})
+        cached = job_cache.get(index)
+        if cached is not None and cached[0] == used:
+            return cached[1]
+        if job.thumbnails is not None and index < len(job.thumbnails):
+            thumb = Image.copy(job.thumbnails[index]) if used else job.thumbnails[index]
+        else:
+            image = job.results[index]
+            # Use 2x thumb size for good quality on high-DPI screens
+            thumb = Image.scale_to_fit(image, Extent(self._thumb_size * 2, self._thumb_size * 2))
         min_height = min(4 * self._apply_button.height(), 2 * self._thumb_size)
         if thumb.extent.height < min_height:
             thumb = Image.crop(thumb, Bounds(0, 0, thumb.extent.width, min_height))
-        if job.result_was_used(index):  # add tiny star icon to mark used results
+        if used:  # add tiny star icon to mark used results
             thumb.draw_image(self._applied_icon, offset=(thumb.extent.width - 28, 4))
-        return thumb.to_icon()
+        icon = thumb.to_icon()
+        job_cache[index] = (used, icon)
+        return icon
 
     def _show_context_menu(self, pos: QPoint):
         item = self.itemAt(pos)
@@ -638,8 +702,52 @@ class HistoryWidget(QListWidget):
         )
         if reply == QMessageBox.StandardButton.Yes:
             self._model.jobs.clear()
-            self.clear()
+            with theme.SignalBlocker(self):
+                self.clear()
+            self._last_job_params = None
             self._model.hide_preview(delete_layer=True)
+
+
+class HistoryStack(QStackedWidget):
+    item_activated = pyqtSignal(QListWidgetItem)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._widgets: dict[DocumentModel, HistoryWidget] = {}
+        self._current = self._create_widget(root.active_model)
+        self.setCurrentWidget(self._current)
+        root.model_removed.connect(self._remove_model)
+
+    def _create_widget(self, model: DocumentModel) -> HistoryWidget:
+        w = HistoryWidget(self)
+        w.item_activated.connect(self.item_activated)
+        w.model_ = model
+        self._widgets[model] = w
+        self.addWidget(w)
+        return w
+
+    @property
+    def current(self) -> HistoryWidget:
+        return self._current
+
+    @property
+    def model(self) -> DocumentModel:
+        return self._current.model_
+
+    @model.setter
+    def model(self, model: DocumentModel):
+        w = self._widgets.get(model)
+        if w is None:
+            w = self._create_widget(model)
+        self._current = w
+        self.setCurrentWidget(w)
+        w.update_apply_button()
+
+    def _remove_model(self, model: DocumentModel):
+        if w := self._widgets.pop(model, None):
+            w.cleanup()
+            self.removeWidget(w)
+            w.deleteLater()
 
 
 class AnimatedListItem(QListWidgetItem):
@@ -651,6 +759,11 @@ class AnimatedListItem(QListWidgetItem):
         self._timer = QTimer()
         self._timer.setSingleShot(False)
         self._timer.timeout.connect(self._next_frame)
+
+    def set_images(self, images: list[QIcon]):
+        self._images = images
+        self._current = 0
+        self.setIcon(images[0])
 
     def start_animation(self):
         if not self._is_running:
@@ -988,11 +1101,15 @@ class GenerationWidget(QWidget):
         self.error_box = ErrorBox(self)
         layout.addWidget(self.error_box)
 
-        self.history = HistoryWidget(self)
-        self.history.item_activated.connect(self.apply_result)
-        layout.addWidget(self.history)
+        self._history_stack = HistoryStack(self)
+        self._history_stack.item_activated.connect(self.apply_result)
+        layout.addWidget(self._history_stack)
 
         self.update_generate_options()
+
+    @property
+    def history(self) -> HistoryWidget:
+        return self._history_stack.current
 
     @property
     def model(self):
@@ -1029,7 +1146,7 @@ class GenerationWidget(QWidget):
             self.queue_button.model = model
             self.progress_bar.model = model
             self.strength_slider.model = model
-            self.history.model_ = model
+            self._history_stack.model = model
             self.update_generate_options()
 
     def apply_result(self, item: QListWidgetItem):

@@ -94,6 +94,8 @@ class LivePreviewArea(QLabel):
 
     def show_image(self, image: Image):
         target = Extent.from_qsize(self.size())
+        if target.width <= 0 or target.height <= 0:
+            target = Extent(256, 256)
         img = Image.scale_to_fit(image, target)
         self.setPixmap(img.to_pixmap())
         self.setMinimumSize(256, 256)
@@ -276,7 +278,10 @@ class LiveWidget(QWidget):
             self.update_region()
             self.update_is_active()
             self.update_is_recording()
-            self.preview_area.clear()
+            if model.live.result_composition is not None:
+                self.show_result(model.live.result_composition)
+            else:
+                self.preview_area.clear()
 
     def toggle_active(self):
         self.model.live.is_active = not self.model.live.is_active

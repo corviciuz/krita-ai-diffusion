@@ -231,3 +231,8 @@ async def test_history(workflows_dir: Path):
     # Pixel values should be close to the originals (allow for WebP compression rounding)
     assert Image.compare(restored_a, img_a) < 0.02
     assert Image.compare(restored_b, img_b) < 0.02
+    assert model2.jobs.memory_usage > 0
+
+    if _sync2._load_task is not None:
+        await _sync2._load_task
+    assert restored_job.results.is_loaded

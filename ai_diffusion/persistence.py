@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import QMessageBox
 
 from . import eventloop
 from .backend.api import FillMode, InpaintMode
-from .image import Image, ImageCollection
+from .image import Extent, Image, ImageCollection
 from .localization import translate as _
 from .model.control import ControlLayer, ControlLayerList
 from .model.custom_workflow import CustomWorkspace
@@ -126,6 +126,8 @@ class ModelSync:
         self._last_change = 0
         self._save_task: asyncio.Task | None = None
         self._image_task: asyncio.Future | None = None
+        self._load_task: asyncio.Task | None = None
+        self._cancelled = False
         if state_bytes := _find_annotation(model.document, "ui.json"):
             try:
                 self._load(model, state_bytes.data())
@@ -135,7 +137,13 @@ class ModelSync:
                 QMessageBox.warning(None, "AI Diffusion Plugin", msg)
         self._track(model)
 
+    def cancel(self):
+        self._cancelled = True
+        if self._load_task is not None and not self._load_task.done():
+            self._load_task.cancel()
+
     def __del__(self):
+        self.cancel()
         try:
             if self._image_task is not None and not self._image_task.done():
                 eventloop.run_until_complete(self._image_task)
@@ -183,6 +191,7 @@ class ModelSync:
             for control_state in region_state.get("control", []):
                 _deserialize(region.control.emplace(), control_state)
 
+        pending: list[tuple[Job, ImageCollection]] = []
         for result in state.get("history", []):
             item = _HistoryResult.from_dict(result)
             images_bytes = next(
@@ -197,12 +206,44 @@ class ModelSync:
                 job = model.jobs.add_job(Job(item.id, item.kind, item.params))
                 job.in_use = item.in_use
                 job.generation_time = item.generation_time
-                results = ImageCollection.from_bytes(images_bytes, item.offsets)
+                results = ImageCollection.from_bytes_lazy(
+                    images_bytes,
+                    item.offsets,
+                    on_loaded=lambda _c, j=job: model.jobs.notify_results_loaded(j),
+                )
                 model.jobs.set_results(job, results)
                 model.jobs.notify_finished(job)
                 self._history.append(item)
                 self._memory_used[item.slot] = images_bytes.size()
                 self._slot_index = max(self._slot_index, item.slot + 1)
+                pending.append((job, results))
+
+        if pending:
+            self._load_task = eventloop.run(self._load_history_images(pending))
+
+    async def _load_history_images(self, pending: list[tuple[Job, ImageCollection]]):
+        loop = asyncio.get_running_loop()
+        for job, results in reversed(pending):
+            if self._cancelled or not self._model.document.is_valid:
+                return
+            if results.is_loaded or self._model.jobs.find(job.id or "") is not job:
+                continue
+            try:
+                if settings.multi_threading:
+                    items, thumbs = await loop.run_in_executor(None, _decode_job_results, results)
+                else:
+                    items, thumbs = _decode_job_results(results)
+                    await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log.warning(f"Persistence: failed to decode history job {job.id}: {e}")
+                continue
+            if self._cancelled or not self._model.document.is_valid:
+                return
+            if not results.is_loaded and self._model.jobs.find(job.id or "") is job:
+                job.thumbnails = thumbs
+                results.commit_lazy(items)
 
     def _track(self, model: DocumentModel):
         model.modified.connect(self._save_later)
@@ -324,6 +365,12 @@ class ModelSync:
             for ext in (fmt.extension for fmt in ImageFileFormat):
                 self._model.document.remove_annotation(f"result{item.slot}.{ext}")
             used -= self._memory_used.pop(item.slot, 0)
+
+
+def _decode_job_results(results: ImageCollection) -> tuple[list[Image], list[Image]]:
+    items = results.decode_lazy()
+    thumbs = [Image.scale_to_fit(img, Extent(192, 192)) for img in items]
+    return items, thumbs
 
 
 def _serialize(obj: QObject):

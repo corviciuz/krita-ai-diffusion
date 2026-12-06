@@ -1332,9 +1332,16 @@ class SettingsDialog(QDialog):
         self.read()
 
     def show(self, style: Style | None = None):
-        self.read()
-        self.connection.update_ui()
+        if not self.isVisible():
+            self.read()
+            self.connection.update_ui()
+        if self.isMinimized():
+            self.setWindowState(
+                (self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive
+            )
         super().show()
+        self.raise_()
+        self.activateWindow()
 
         if style:
             self._list.setCurrentRow(1)
